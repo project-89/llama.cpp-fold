@@ -49,6 +49,13 @@ llm_build_llama<embed>::llm_build_llama(const llama_model & model, const llm_gra
                 Qcur = ggml_add(ctx0, Qcur, model.layers[il].bq);
                 cb(Qcur, "Qcur", il);
             }
+
+            // CLR: zero dead head Q-projection outputs
+            if (model.layers[il].clr_q_mask) {
+                Qcur = ggml_mul(ctx0, Qcur, model.layers[il].clr_q_mask);
+                cb(Qcur, "Qcur_clr_masked", il);
+            }
+
             ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s);
             cb(Kcur, "Kcur", il);
             if (model.layers[il].bk) {

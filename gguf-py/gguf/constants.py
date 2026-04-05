@@ -355,6 +355,10 @@ class Keys:
         BETA                = "xielu.beta"
         EPS                 = "xielu.eps"
 
+    class CLR:
+        TAU                          = "{arch}.clr.tau"
+        DEAD_HEAD_MASK               = "{arch}.clr.dead_head_mask"
+
 
 #
 # recommended mapping of model tensor names for storage in gguf
@@ -4203,6 +4207,10 @@ KEY_SSM_DT_B_C_RMS     = Keys.SSM.DT_B_C_RMS
 
 # KDA
 KEY_KDA_HEAD_DIM       = Keys.KDA.HEAD_DIM
+
+# CLR (Coherence Lattice Runtime)
+KEY_CLR_TAU             = Keys.CLR.TAU
+KEY_CLR_DEAD_HEAD_MASK  = Keys.CLR.DEAD_HEAD_MASK
 
 # tokenization
 KEY_TOKENIZER_MODEL      = Keys.Tokenizer.MODEL

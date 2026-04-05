@@ -490,6 +490,10 @@ struct llama_layer {
     // gemma4 layer output scale
     struct ggml_tensor * out_scale = nullptr;
 
+    // CLR (Coherence Lattice Runtime) dead head Q-projection mask
+    // shape: [n_embd_head * n_head, 1] — 0.0 for dead heads, 1.0 for live heads
+    struct ggml_tensor * clr_q_mask = nullptr;
+
     struct llama_layer_posnet posnet;
 
     struct llama_layer_convnext convnext;

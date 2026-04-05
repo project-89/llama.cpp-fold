@@ -7521,6 +7521,60 @@ class Gemma4Model(Gemma3Model):
         self.gguf_writer.add_rope_dimension_count(n_rot_full)
         self.gguf_writer.add_rope_dimension_count_swa(n_rot_swa)
 
+        # CLR (Coherence Lattice Runtime) dead head metadata
+        self._write_clr_metadata()
+
+    def _write_clr_metadata(self) -> None:
+        """Read CLR pruning metadata and write dead head masks to GGUF."""
+        import json
+        from pathlib import Path
+
+        model_dir = Path(self.dir_model)
+        hooks_path = model_dir / "runtime_hooks.json"
+        meta_path = model_dir / "clr_meta.json"
+
+        if not hooks_path.exists():
+            return
+
+        logger.info(f"CLR: found runtime_hooks.json, reading dead head metadata")
+
+        with open(hooks_path) as f:
+            hooks = json.load(f)
+
+        dead_heads = hooks.get("coherence", {}).get("dead_heads", {})
+        if not dead_heads:
+            logger.info("CLR: no dead_heads found in runtime_hooks.json")
+            return
+
+        n_layer = self.block_count
+
+        # Convert per-layer dead head lists to uint32 bitmasks
+        # bit i = 1 means head i is dead
+        masks = []
+        total_dead = 0
+        for il in range(n_layer):
+            layer_dead = dead_heads.get(str(il), [])
+            mask = 0
+            for head_idx in layer_dead:
+                mask |= (1 << head_idx)
+            masks.append(mask)
+            total_dead += len(layer_dead)
+
+        if total_dead == 0:
+            return
+
+        self.gguf_writer.add_clr_dead_head_mask(masks)
+
+        # Read tau from clr_meta.json if available
+        if meta_path.exists():
+            with open(meta_path) as f:
+                clr_meta = json.load(f)
+            tau = clr_meta.get("tau", 0.0)
+            if tau > 0:
+                self.gguf_writer.add_clr_tau(tau)
+
+        logger.info(f"CLR: wrote dead head masks for {n_layer} layers ({total_dead} total dead heads)")
+
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         # full layer uses "proportional" rope with partial_rotary_factor=0.25
         # the expected ordering is cc000000ss000000 (c = cos, s = sin, 0 = unrotated),

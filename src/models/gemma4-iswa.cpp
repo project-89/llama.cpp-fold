@@ -55,6 +55,12 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
             Qcur = build_lora_mm(model.layers[il].wq, cur);
             cb(Qcur, "Qcur", il);
 
+            // CLR: zero dead head Q-projection outputs
+            if (model.layers[il].clr_q_mask) {
+                Qcur = ggml_mul(ctx0, Qcur, model.layers[il].clr_q_mask);
+                cb(Qcur, "Qcur_clr_masked", il);
+            }
+
             Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
 
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);

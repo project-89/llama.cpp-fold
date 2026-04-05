@@ -2601,6 +2601,19 @@ void llama_model::load_hparams(llama_model_loader & ml) {
     }
 
     hparams.rope_type = llama_model_rope_type(this);
+
+    // CLR (Coherence Lattice Runtime) metadata
+    ml.get_key(LLM_KV_CLR_TAU, hparams.clr_tau, false);
+    std::fill(hparams.clr_dead_head_mask.begin(), hparams.clr_dead_head_mask.end(), 0u);
+    hparams.clr_has_dead_heads = false;
+    if (ml.get_arr(LLM_KV_CLR_DEAD_HEAD_MASK, hparams.clr_dead_head_mask, false)) {
+        for (uint32_t il = 0; il < hparams.n_layer; il++) {
+            if (hparams.clr_dead_head_mask[il] != 0) {
+                hparams.clr_has_dead_heads = true;
+                break;
+            }
+        }
+    }
 }
 
 void llama_model::load_vocab(llama_model_loader & ml) {
@@ -7904,6 +7917,82 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // CLR: create dead head Q-projection masks
+    if (hparams.clr_has_dead_heads) {
+        const int n_mask_max = n_layer;
+
+        // count how many mask tensors we need
+        int n_masks = 0;
+        int total_dead = 0;
+        for (int il = 0; il < n_mask_max; il++) {
+            if (hparams.clr_dead_head_mask[il] != 0) {
+                n_masks++;
+                total_dead += __builtin_popcount(hparams.clr_dead_head_mask[il]);
+            }
+        }
+
+        if (n_masks > 0) {
+            // create a context for the mask tensors
+            size_t ctx_size = ggml_tensor_overhead() * n_masks;
+            ggml_init_params ctx_params = {
+                /*.mem_size   =*/ ctx_size,
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context_ptr ctx_clr(ggml_init(ctx_params));
+            if (!ctx_clr) {
+                throw std::runtime_error("failed to create CLR mask context");
+            }
+
+            // create mask tensors and track total buffer size needed
+            std::vector<std::pair<int, ggml_tensor *>> mask_tensors;
+            for (int il = 0; il < n_mask_max; il++) {
+                uint32_t mask = hparams.clr_dead_head_mask[il];
+                if (mask == 0) continue;
+
+                const int64_t n_embd_head = hparams.n_embd_head_k(il);
+                const int64_t n_heads     = hparams.n_head(il);
+                const int64_t mask_size   = n_embd_head * n_heads;
+
+                char name[64];
+                snprintf(name, sizeof(name), "clr_q_mask_%d", il);
+                ggml_tensor * t = ggml_new_tensor_1d(ctx_clr.get(), GGML_TYPE_F32, mask_size);
+                ggml_set_name(t, name);
+                mask_tensors.push_back({il, t});
+                layers[il].clr_q_mask = t;
+            }
+
+            // allocate a CPU buffer for the masks
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clr.get(), ggml_backend_cpu_buffer_type()));
+
+            // fill the mask data
+            for (auto & [il, t] : mask_tensors) {
+                uint32_t mask = hparams.clr_dead_head_mask[il];
+                const int n_embd_head = hparams.n_embd_head_k(il);
+                const int n_heads     = hparams.n_head(il);
+
+                float * data = (float *)t->data;
+                for (int ih = 0; ih < n_heads; ih++) {
+                    bool is_dead = (mask & (1u << ih)) != 0;
+                    float val = is_dead ? 0.0f : 1.0f;
+                    for (int j = 0; j < n_embd_head; j++) {
+                        data[ih * n_embd_head + j] = val;
+                    }
+                }
+
+                int n_dead = __builtin_popcount(mask);
+                LLAMA_LOG_INFO("CLR: layer %d: %d/%d heads dead (Q-proj masked)\n", il, n_dead, n_heads);
+            }
+
+            // store the context and buffer
+            std::vector<ggml_backend_buffer_ptr> bufs;
+            bufs.push_back(std::move(buf));
+            pimpl->ctxs_bufs.emplace_back(std::move(ctx_clr), std::move(bufs));
+
+            LLAMA_LOG_INFO("CLR: created Q-projection masks for %d layers (%d total dead heads)\n", n_masks, total_dead);
+        }
+    }
+
     return true;
 }
 
@@ -8072,6 +8161,21 @@ void llama_model::print_info() const {
         LLAMA_LOG_INFO("%s: ssm_dt_rank           = %u\n",     __func__, hparams.ssm_dt_rank);
         LLAMA_LOG_INFO("%s: ssm_n_group           = %u\n",     __func__, hparams.ssm_n_group);
         LLAMA_LOG_INFO("%s: ssm_dt_b_c_rms        = %d\n",     __func__, hparams.ssm_dt_b_c_rms);
+    }
+
+    // CLR metadata
+    if (hparams.clr_has_dead_heads) {
+        int total_dead = 0;
+        int layers_with_dead = 0;
+        for (uint32_t il = 0; il < hparams.n_layer; il++) {
+            uint32_t mask = hparams.clr_dead_head_mask[il];
+            if (mask != 0) {
+                total_dead += __builtin_popcount(mask);
+                layers_with_dead++;
+            }
+        }
+        LLAMA_LOG_INFO("%s: clr_tau               = %.4f\n",   __func__, hparams.clr_tau);
+        LLAMA_LOG_INFO("%s: clr_dead_heads        = %d (in %d layers)\n", __func__, total_dead, layers_with_dead);
     }
 
     LLAMA_LOG_INFO("%s: model type            = %s\n",     __func__, type_name().c_str());

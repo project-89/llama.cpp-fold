@@ -341,6 +341,10 @@ enum llm_kv {
     LLM_KV_DENSE_2_FEAT_OUT,
     LLM_KV_DENSE_3_FEAT_IN,
     LLM_KV_DENSE_3_FEAT_OUT,
+
+    // CLR (Coherence Lattice Runtime) inference optimization
+    LLM_KV_CLR_TAU,
+    LLM_KV_CLR_DEAD_HEAD_MASK,
 };
 
 enum llm_tensor {

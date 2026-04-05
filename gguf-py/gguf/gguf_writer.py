@@ -949,6 +949,13 @@ class GGUFWriter:
     def add_attn_temperature_scale(self, value: float) -> None:
         self.add_float32(Keys.Attention.TEMPERATURE_SCALE.format(arch=self.arch), value)
 
+    # CLR (Coherence Lattice Runtime) metadata
+    def add_clr_tau(self, value: float) -> None:
+        self.add_float32(Keys.CLR.TAU.format(arch=self.arch), value)
+
+    def add_clr_dead_head_mask(self, value: Sequence[int]) -> None:
+        self.add_array(Keys.CLR.DEAD_HEAD_MASK.format(arch=self.arch), value)
+
     def add_pooling_type(self, value: PoolingType) -> None:
         self.add_uint32(Keys.LLM.POOLING_TYPE.format(arch=self.arch), value.value)
 

@@ -195,6 +195,11 @@ struct llama_hparams {
     uint32_t dense_3_feat_in  = 0;  // in_features of the 3_Dense
     uint32_t dense_3_feat_out = 0;  // out_features of the 3_Dense
 
+    // CLR (Coherence Lattice Runtime) inference optimization
+    float    clr_tau = 0.0f;           // BKT death threshold (0 = disabled)
+    std::array<uint32_t, LLAMA_MAX_LAYERS> clr_dead_head_mask;  // per-layer bitmask of dead heads (bit i = head i is dead)
+    bool     clr_has_dead_heads = false;  // true if any dead head mask is non-zero
+
     // xIELU
     std::array<float, LLAMA_MAX_LAYERS> xielu_alpha_n;
     std::array<float, LLAMA_MAX_LAYERS> xielu_alpha_p;
