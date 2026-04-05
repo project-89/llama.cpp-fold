@@ -7524,6 +7524,33 @@ class Gemma4Model(Gemma3Model):
         # CLR (Coherence Lattice Runtime) dead head metadata
         self._write_clr_metadata()
 
+        # CLR: Override head counts for restructured models (dead heads physically removed)
+        clr_path = self.dir_model / "clr_restructure.json"
+        if clr_path.exists():
+            import json
+            clr = json.loads(clr_path.read_text())
+            if clr.get("restructured"):
+                n_live_q = clr.get("n_live_q_sliding", 4)
+                n_live_kv = clr.get("n_live_kv_sliding", 1)
+                # Build per-layer arrays with reduced counts for restructured sliding layers
+                restructured_layers = set(clr.get("sliding_layers_restructured", []))
+                q_arr = []
+                kv_arr = []
+                for il in range(self.block_count):
+                    if il in restructured_layers:
+                        q_arr.append(n_live_q)
+                        kv_arr.append(n_live_kv)
+                    elif swa_layers[il]:
+                        q_arr.append(num_key_value_heads_swa * (self.hparams["num_attention_heads"] // self.hparams["num_key_value_heads"]))
+                        kv_arr.append(num_key_value_heads_swa)
+                    else:
+                        q_full = self.hparams.get("num_global_attention_heads", self.hparams["num_attention_heads"])
+                        q_arr.append(q_full)
+                        kv_arr.append(num_key_value_heads_full if num_key_value_heads_full else self.hparams["num_key_value_heads"])
+                self.gguf_writer.add_head_count(q_arr)
+                self.gguf_writer.add_head_count_kv(kv_arr)
+                logger.info(f"CLR: restructured model — per-layer head counts: sliding={n_live_q}Q/{n_live_kv}KV")
+
     def _write_clr_metadata(self) -> None:
         """Read CLR pruning metadata and write dead head masks to GGUF."""
         import json
