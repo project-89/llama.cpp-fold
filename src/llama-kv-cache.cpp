@@ -1137,9 +1137,27 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
 
+    if (n_embd_k_gqa != hparams.n_embd_k_gqa(il)) {
+        LLAMA_LOG_ERROR("CLR DEBUG: get_k mismatch layer %d: cache ne[0]=%llu, hparams expects %u (ikv=%d)\n",
+            il, (unsigned long long)n_embd_k_gqa, hparams.n_embd_k_gqa(il), ikv);
+    }
     assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
+
+    // Debug: check view bounds
+    {
+        uint64_t view_size = ggml_row_size(k->type, hparams.n_embd_head_k(il)) * hparams.n_head_kv(il) * n_kv * ns;
+        uint64_t view_offs = ggml_row_size(k->type, n_embd_k_gqa * kv_size) * sinfo.s0;
+        uint64_t src_size = ggml_nbytes(k);
+        if (view_size + view_offs > src_size) {
+            LLAMA_LOG_ERROR("CLR DEBUG: get_k OOB layer %d: view_size=%llu + view_offs=%llu > src_size=%llu "
+                "(n_kv=%u, ns=%u, kv_size=%llu, n_embd_k_gqa=%llu, head_k=%u, n_kv_heads=%u)\n",
+                il, (unsigned long long)view_size, (unsigned long long)view_offs, (unsigned long long)src_size,
+                n_kv, ns, (unsigned long long)kv_size, (unsigned long long)n_embd_k_gqa,
+                hparams.n_embd_head_k(il), hparams.n_head_kv(il));
+        }
+    }
 
     return ggml_view_4d(ctx, k,
             hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
