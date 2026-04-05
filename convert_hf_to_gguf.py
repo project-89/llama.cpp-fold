@@ -7524,32 +7524,31 @@ class Gemma4Model(Gemma3Model):
         # CLR (Coherence Lattice Runtime) dead head metadata
         self._write_clr_metadata()
 
-        # CLR: Override head counts for restructured models (dead heads physically removed)
+        # CLR: Override head/dim counts for architecturally restructured models.
+        # Instead of per-layer arrays (which ISWA doesn't fully support), we use
+        # scalar head_count with adjusted head_dim to match the restructured weights.
+        # Dead heads removed → fewer heads, but we absorb it into head_dim for full-attn.
         clr_path = self.dir_model / "clr_restructure.json"
         if clr_path.exists():
             import json
             clr = json.loads(clr_path.read_text())
-            if clr.get("restructured"):
+            if clr.get("restructured") and clr.get("architectural"):
                 n_live_q = clr.get("n_live_q_sliding", 4)
                 n_live_kv = clr.get("n_live_kv_sliding", 1)
-                # Build per-layer arrays with reduced counts for restructured sliding layers
-                restructured_layers = set(clr.get("sliding_layers_restructured", []))
-                q_arr = []
-                kv_arr = []
-                for il in range(self.block_count):
-                    if il in restructured_layers:
-                        q_arr.append(n_live_q)
-                        kv_arr.append(n_live_kv)
-                    elif swa_layers[il]:
-                        q_arr.append(num_key_value_heads_swa * (self.hparams["num_attention_heads"] // self.hparams["num_key_value_heads"]))
-                        kv_arr.append(num_key_value_heads_swa)
-                    else:
-                        q_full = self.hparams.get("num_global_attention_heads", self.hparams["num_attention_heads"])
-                        q_arr.append(q_full)
-                        kv_arr.append(num_key_value_heads_full if num_key_value_heads_full else self.hparams["num_key_value_heads"])
-                self.gguf_writer.add_head_count(q_arr)
-                self.gguf_writer.add_head_count_kv(kv_arr)
-                logger.info(f"CLR: restructured model — per-layer head counts: sliding={n_live_q}Q/{n_live_kv}KV")
+                # Reframe: global n_head = n_live_q, adjust full-attn head_dim accordingly
+                # Original: 8 heads × 512d = 4096 (full-attn)
+                # New:      4 heads × 1024d = 4096 (same total, fewer heads, bigger dim)
+                new_head_dim_full = (self.hparams["num_attention_heads"] * head_dim_full) // n_live_q
+                new_head_dim_swa = head_dim_swa  # unchanged: 4*256=1024
+                self.gguf_writer.add_head_count(n_live_q)
+                self.gguf_writer.add_head_count_kv(n_live_kv)
+                self.gguf_writer.add_key_length(new_head_dim_full)
+                self.gguf_writer.add_value_length(new_head_dim_full)
+                # Recompute n_rot for the new full-attn head_dim
+                n_rot_full_new = int(new_head_dim_full)
+                self.gguf_writer.add_rope_dimension_count(n_rot_full_new)
+                logger.info(f"CLR: architectural restructure — n_head={n_live_q}, n_kv={n_live_kv}, "
+                           f"head_dim_full={new_head_dim_full}, head_dim_swa={new_head_dim_swa}")
 
     def _write_clr_metadata(self) -> None:
         """Read CLR pruning metadata and write dead head masks to GGUF."""
