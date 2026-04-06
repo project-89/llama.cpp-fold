@@ -196,6 +196,7 @@ public:
 
     ggml_tensor * build_input_k_rot(ggml_context * ctx) const;
     ggml_tensor * build_input_v_rot(ggml_context * ctx) const;
+    ggml_tensor * build_input_v_rot_inv(ggml_context * ctx) const;  // CLR RR: inverse V rotation
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
@@ -207,6 +208,7 @@ public:
 
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;
+    void set_input_v_rot_inv(ggml_tensor * dst) const;  // CLR RR: inverse V rotation
 
 private:
     const llama_model & model;
@@ -241,6 +243,12 @@ private:
 
     // pre-computed hadamard martrices
     std::unordered_map<int64_t, std::vector<float>> attn_rot_hadamard;
+
+    // CLR: Random Rotation (RR) for KV cache compression
+    // One matrix per unique head_dim — [head_dim, head_dim] orthogonal rotation
+    bool clr_rr_enabled = false;
+    std::unordered_map<int64_t, std::vector<float>> clr_rr_matrices;      // head_dim -> Pi (orthogonal matrix, row-major)
+    std::unordered_map<int64_t, std::vector<float>> clr_rr_matrices_inv;  // head_dim -> Pi^T (transpose = inverse)
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
@@ -279,6 +287,7 @@ private:
                     ggml_tensor * cur,
                     ggml_tensor * shift,
                     ggml_tensor * rot,
+                    ggml_tensor * rot_inv,  // CLR RR: inverse rotation (nullptr for Hadamard)
                     ggml_tensor * factors,
                           float   freq_base,
                           float   freq_scale,
@@ -369,6 +378,7 @@ public:
 
     ggml_tensor * build_input_k_rot(ggml_context * ctx) const;
     ggml_tensor * build_input_v_rot(ggml_context * ctx) const;
+    ggml_tensor * build_input_v_rot_inv(ggml_context * ctx) const;  // CLR RR: inverse V rotation
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
@@ -379,6 +389,7 @@ public:
 
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;
+    void set_input_v_rot_inv(ggml_tensor * dst) const;  // CLR RR: inverse V rotation
 
 private:
     llama_memory_status status;

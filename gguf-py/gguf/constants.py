@@ -360,6 +360,8 @@ class Keys:
         DEAD_HEAD_MASK               = "{arch}.clr.dead_head_mask"
         KV_K_TYPES                   = "{arch}.clr.kv_k_types"
         KV_V_TYPES                   = "{arch}.clr.kv_v_types"
+        RR_ENABLED                   = "{arch}.clr.rr_enabled"
+        RR_SEED                      = "{arch}.clr.rr_seed"
 
 
 #

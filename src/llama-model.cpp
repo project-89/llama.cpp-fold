@@ -2635,6 +2635,21 @@ void llama_model::load_hparams(llama_model_loader & ml) {
         }
         LLAMA_LOG_INFO("%s: CLR: per-layer V cache types for %d layers\n", __func__, n_custom);
     }
+
+    // CLR Random Rotation (RR) for KV cache compression
+    {
+        bool rr_enabled = false;
+        if (ml.get_key(LLM_KV_CLR_RR_ENABLED, rr_enabled, false)) {
+            hparams.clr_rr_enabled = rr_enabled;
+        }
+        uint32_t rr_seed = 42;
+        if (ml.get_key(LLM_KV_CLR_RR_SEED, rr_seed, false)) {
+            hparams.clr_rr_seed = rr_seed;
+        }
+        if (hparams.clr_rr_enabled) {
+            LLAMA_LOG_INFO("%s: CLR: Random Rotation enabled (seed = %u)\n", __func__, hparams.clr_rr_seed);
+        }
+    }
 }
 
 void llama_model::load_vocab(llama_model_loader & ml) {
@@ -8207,6 +8222,10 @@ void llama_model::print_info() const {
         }
         LLAMA_LOG_INFO("%s: clr_kv_types          = K: %d layers, V: %d layers with per-layer types\n",
                 __func__, n_k_custom, n_v_custom);
+    }
+
+    if (hparams.clr_rr_enabled) {
+        LLAMA_LOG_INFO("%s: clr_rr                = enabled (seed = %u)\n", __func__, hparams.clr_rr_seed);
     }
 
     LLAMA_LOG_INFO("%s: model type            = %s\n",     __func__, type_name().c_str());

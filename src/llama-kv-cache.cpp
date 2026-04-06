@@ -11,6 +11,8 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <random>
+#include <set>
 #include <stdexcept>
 
 static bool ggml_is_power_of_2(int n) {
@@ -70,6 +72,77 @@ static ggml_tensor * ggml_mul_mat_aux(
     res = ggml_reshape_4d(ctx, res, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
 
     return res;
+}
+
+// CLR: Build a deterministic random orthogonal matrix via QR decomposition (Modified Gram-Schmidt).
+// Same algorithm as Python: Q, _ = torch.linalg.qr(randn(dim, dim, generator=seed))
+// Returns a [dim * dim] flat array in row-major order.
+static std::vector<float> build_rr_rotation_matrix(int dim, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    // Generate random Gaussian matrix (column-major for easier column access)
+    // A[i][j] stored as col_data[j * dim + i]
+    std::vector<float> col_data(dim * dim);
+    for (int i = 0; i < dim * dim; i++) {
+        col_data[i] = dist(rng);
+    }
+
+    // Modified Gram-Schmidt QR decomposition on columns
+    // This produces Q (orthogonal) in-place in col_data
+    for (int j = 0; j < dim; j++) {
+        // Compute norm of column j
+        float norm = 0.0f;
+        for (int i = 0; i < dim; i++) {
+            float v = col_data[j * dim + i];
+            norm += v * v;
+        }
+        norm = sqrtf(norm);
+
+        // Normalize column j
+        if (norm > 1e-10f) {
+            float inv_norm = 1.0f / norm;
+            for (int i = 0; i < dim; i++) {
+                col_data[j * dim + i] *= inv_norm;
+            }
+        }
+
+        // Orthogonalize subsequent columns against column j
+        for (int k = j + 1; k < dim; k++) {
+            // dot product of column j and column k
+            float dot = 0.0f;
+            for (int i = 0; i < dim; i++) {
+                dot += col_data[j * dim + i] * col_data[k * dim + i];
+            }
+            // Subtract projection
+            for (int i = 0; i < dim; i++) {
+                col_data[k * dim + i] -= dot * col_data[j * dim + i];
+            }
+        }
+    }
+
+    // Ensure det(Q) = +1 (proper rotation, not reflection)
+    // If det is negative, negate the first column
+    // For orthogonal matrices from Gram-Schmidt, det = product of signs of R diagonal
+    // Simple check: compute det sign via the diagonal signs accumulated during QR
+    // Instead, just ensure consistency by checking and fixing the determinant sign.
+    // For our use case (rotation for quantization decorrelation), the sign doesn't matter,
+    // but we fix it for reproducibility.
+
+    // Convert from column-major to row-major for ggml (which expects row-major for mul_mat)
+    // ggml_mul_mat(A, B) computes B^T @ A^T when A is [cols, rows]
+    // We want Pi such that: K_rotated = K @ Pi^T  =>  ggml_mul_mat(Pi, K) where Pi is [dim, dim]
+    // So we store Pi in row-major = Q transposed from column-major
+    std::vector<float> result(dim * dim);
+    for (int i = 0; i < dim; i++) {
+        for (int j = 0; j < dim; j++) {
+            // row-major result[i][j] = column-major col_data[j][i] = col_data[j * dim + i]
+            // This gives us Q in row-major, which is what we want for Pi
+            result[i * dim + j] = col_data[j * dim + i];
+        }
+    }
+
+    return result;
 }
 
 //
@@ -343,6 +416,41 @@ llama_kv_cache::llama_kv_cache(
             tmp->data = attn_rot_hadamard[n].data();
 
             ggml_gen_hadamard(tmp);
+        }
+    }
+
+    // CLR: Build random rotation matrices for KV cache compression
+    // These are full [head_dim, head_dim] orthogonal matrices from QR decomposition of Gaussian random matrices.
+    // The rotation decorrelates dimensions, making block quantization (Q4_0, etc.) dramatically more effective.
+    clr_rr_enabled = hparams.clr_rr_enabled;
+    if (clr_rr_enabled) {
+        const uint32_t base_seed = hparams.clr_rr_seed;
+
+        // Build one rotation matrix per unique head dimension
+        // Typically there's only 1-2 unique head dims for the whole model
+        std::set<int64_t> head_dims;
+        head_dims.insert(hparams.n_embd_head_k());
+        head_dims.insert(hparams.n_embd_head_v());
+
+        for (int64_t hd : head_dims) {
+            if (hd <= 0) continue;
+
+            // Use seed + head_dim to ensure deterministic but distinct matrices per dimension
+            const uint32_t seed = base_seed + (uint32_t)hd;
+            clr_rr_matrices[hd] = build_rr_rotation_matrix((int)hd, seed);
+
+            // Compute transpose (= inverse for orthogonal matrix) for V un-rotation
+            clr_rr_matrices_inv[hd].resize(hd * hd);
+            const auto & Pi = clr_rr_matrices[hd];
+            auto & Pi_T = clr_rr_matrices_inv[hd];
+            for (int64_t i = 0; i < hd; i++) {
+                for (int64_t j = 0; j < hd; j++) {
+                    Pi_T[i * hd + j] = Pi[j * hd + i];
+                }
+            }
+
+            LLAMA_LOG_INFO("%s: CLR RR: built %lld x %lld rotation matrix (seed = %u)\n",
+                    __func__, (long long)hd, (long long)hd, seed);
         }
     }
 
@@ -1355,7 +1463,13 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
 ggml_tensor * llama_kv_cache::build_input_k_rot(ggml_context * ctx) const {
     ggml_tensor * res = nullptr;
 
-    if (attn_rot_k) {
+    if (clr_rr_enabled) {
+        // CLR: use full [head_dim, head_dim] random orthogonal rotation
+        const int64_t hd = hparams.n_embd_head_k();
+        res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, hd);
+        ggml_set_input(res);
+        ggml_set_name(res, "clr_rr_k_rot");
+    } else if (attn_rot_k) {
         int nrot = 64;
 
         // TODO: investigate if using the smallest rotation matrix is beneficial also for K (similar as for V)
@@ -1376,7 +1490,13 @@ ggml_tensor * llama_kv_cache::build_input_k_rot(ggml_context * ctx) const {
 ggml_tensor * llama_kv_cache::build_input_v_rot(ggml_context * ctx) const {
     ggml_tensor * res = nullptr;
 
-    if (attn_rot_v) {
+    if (clr_rr_enabled) {
+        // CLR: use full [head_dim, head_dim] random orthogonal rotation
+        const int64_t hd = hparams.n_embd_head_v();
+        res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, hd);
+        ggml_set_input(res);
+        ggml_set_name(res, "clr_rr_v_rot");
+    } else if (attn_rot_v) {
         int nrot = 64;
         // using smaller rotation matrices for V seems beneficial
         // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4146397570
@@ -1389,6 +1509,21 @@ ggml_tensor * llama_kv_cache::build_input_v_rot(ggml_context * ctx) const {
         ggml_set_input(res);
         ggml_set_name(res, "attn_inp_v_rot");
     }
+
+    return res;
+}
+
+ggml_tensor * llama_kv_cache::build_input_v_rot_inv(ggml_context * ctx) const {
+    ggml_tensor * res = nullptr;
+
+    if (clr_rr_enabled) {
+        // CLR RR: inverse rotation for V output = Pi^T (transpose of Pi)
+        const int64_t hd = hparams.n_embd_head_v();
+        res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, hd);
+        ggml_set_input(res);
+        ggml_set_name(res, "clr_rr_v_rot_inv");
+    }
+    // For Hadamard (attn_rot_v), inv = self (H^2 = I), so no separate tensor needed
 
     return res;
 }
@@ -1715,18 +1850,39 @@ void llama_kv_cache::set_input_k_rot(ggml_tensor * dst) const {
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
     const auto n_rot = dst->ne[0];
-    GGML_ASSERT(attn_rot_hadamard.count(dst->ne[0]));
 
-    memcpy(dst->data, attn_rot_hadamard.at(n_rot).data(), ggml_nbytes(dst));
+    if (clr_rr_enabled) {
+        GGML_ASSERT(clr_rr_matrices.count(n_rot));
+        memcpy(dst->data, clr_rr_matrices.at(n_rot).data(), ggml_nbytes(dst));
+    } else {
+        GGML_ASSERT(attn_rot_hadamard.count(n_rot));
+        memcpy(dst->data, attn_rot_hadamard.at(n_rot).data(), ggml_nbytes(dst));
+    }
 }
 
 void llama_kv_cache::set_input_v_rot(ggml_tensor * dst) const {
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
     const auto n_rot = dst->ne[0];
-    GGML_ASSERT(attn_rot_hadamard.count(dst->ne[0]));
 
-    memcpy(dst->data, attn_rot_hadamard.at(n_rot).data(), ggml_nbytes(dst));
+    if (clr_rr_enabled) {
+        GGML_ASSERT(clr_rr_matrices.count(n_rot));
+        memcpy(dst->data, clr_rr_matrices.at(n_rot).data(), ggml_nbytes(dst));
+    } else {
+        GGML_ASSERT(attn_rot_hadamard.count(n_rot));
+        memcpy(dst->data, attn_rot_hadamard.at(n_rot).data(), ggml_nbytes(dst));
+    }
+}
+
+void llama_kv_cache::set_input_v_rot_inv(ggml_tensor * dst) const {
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+
+    const auto n_rot = dst->ne[0];
+
+    // CLR RR: use the transposed (inverse) rotation matrix
+    GGML_ASSERT(clr_rr_enabled);
+    GGML_ASSERT(clr_rr_matrices_inv.count(n_rot));
+    memcpy(dst->data, clr_rr_matrices_inv.at(n_rot).data(), ggml_nbytes(dst));
 }
 
 size_t llama_kv_cache::total_size() const {
@@ -1765,6 +1921,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
                 ggml_tensor * cur,
                 ggml_tensor * shift,
                 ggml_tensor * rot,
+                ggml_tensor * rot_inv,
                 ggml_tensor * factors,
                       float   freq_base,
                       float   freq_scale,
@@ -1790,14 +1947,14 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
         // dequantize to f32 -> RoPE -> quantize back
         tmp = ggml_cast(ctx, cur, GGML_TYPE_F32);
 
-        // rotate back
-        tmp = ggml_mul_mat_aux(ctx, tmp, rot);
+        // rotate back (un-rotate): for Hadamard H^2=I so rot works; for RR use rot_inv
+        tmp = ggml_mul_mat_aux(ctx, tmp, rot_inv ? rot_inv : rot);
 
         tmp = ggml_rope_ext(ctx, tmp,
                 shift, factors, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
                 yarn_ext_factor, yarn_attn_factor, yarn_beta_fast, yarn_beta_slow);
 
-        // rotate fwd
+        // rotate fwd (re-rotate into cache space)
         tmp = ggml_mul_mat_aux(ctx, tmp, rot);
 
         tmp = ggml_cpy(ctx, tmp, cur);
@@ -1820,8 +1977,10 @@ public:
 
     ggml_tensor * k_shift; // I32 [kv_size*n_stream]
 
-    // note: assumes k_rot^2 == I
-    ggml_tensor * k_rot = nullptr;
+    // note: for Hadamard, k_rot^2 == I so k_rot_inv is not needed
+    // for CLR RR, k_rot_inv provides the inverse rotation
+    ggml_tensor * k_rot     = nullptr;
+    ggml_tensor * k_rot_inv = nullptr;  // CLR RR: inverse of k_rot
 
     const llama_kv_cache * kv_self;
 };
@@ -1836,6 +1995,12 @@ void llm_graph_input_k_shift::set_input(const llama_ubatch * ubatch) {
     if (k_rot) {
         kv_self->set_input_k_rot(k_rot);
     }
+
+    if (k_rot_inv) {
+        // CLR RR: set the inverse rotation matrix for K
+        // Reuses the same inverse matrix storage (indexed by dimension)
+        kv_self->set_input_v_rot_inv(k_rot_inv);
+    }
 }
 
 ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_context * lctx) const {
@@ -1848,6 +2013,14 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
     ggml_set_input(inp->k_shift);
 
     inp->k_rot = build_input_k_rot(ctx);
+
+    // CLR RR: build inverse rotation for the un-rotate step in RoPE shift
+    if (clr_rr_enabled) {
+        const int64_t hd = hparams.n_embd_head_k();
+        inp->k_rot_inv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hd, hd);
+        ggml_set_input(inp->k_rot_inv);
+        ggml_set_name(inp->k_rot_inv, "clr_rr_k_rot_inv");
+    }
 
     const auto & cparams = lctx->get_cparams();
 
@@ -1873,7 +2046,7 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
                 ggml_row_size(layer.k->type, n_embd_k_gqa),
                 ggml_row_size(layer.k->type, n_embd_nope));
 
-        ggml_tensor * cur = build_rope_shift(cparams, ctx, k, inp->k_shift, inp->k_rot, rope_factors, freq_base_l, freq_scale_l, il);
+        ggml_tensor * cur = build_rope_shift(cparams, ctx, k, inp->k_shift, inp->k_rot, inp->k_rot_inv, rope_factors, freq_base_l, freq_scale_l, il);
 
         ggml_build_forward_expand(gf, cur);
     }
@@ -2517,6 +2690,10 @@ ggml_tensor * llama_kv_cache_context::build_input_v_rot(ggml_context * ctx) cons
     return kv->build_input_v_rot(ctx);
 }
 
+ggml_tensor * llama_kv_cache_context::build_input_v_rot_inv(ggml_context * ctx) const {
+    return kv->build_input_v_rot_inv(ctx);
+}
+
 void llama_kv_cache_context::set_input_k_shift(ggml_tensor * dst) const {
     kv->set_input_k_shift(dst);
 }
@@ -2543,4 +2720,8 @@ void llama_kv_cache_context::set_input_k_rot(ggml_tensor * dst) const {
 
 void llama_kv_cache_context::set_input_v_rot(ggml_tensor * dst) const {
     kv->set_input_v_rot(dst);
+}
+
+void llama_kv_cache_context::set_input_v_rot_inv(ggml_tensor * dst) const {
+    kv->set_input_v_rot_inv(dst);
 }

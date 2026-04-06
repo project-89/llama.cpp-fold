@@ -205,6 +205,10 @@ struct llama_hparams {
     std::array<int32_t, LLAMA_MAX_LAYERS> clr_kv_v_type;  // ggml_type values per layer
     bool     clr_has_kv_types = false;  // true if per-layer KV types are specified
 
+    // CLR Random Rotation (RR) for KV cache compression
+    bool     clr_rr_enabled = false;    // true if random rotation is active
+    uint32_t clr_rr_seed    = 42;       // seed for deterministic rotation matrix generation
+
     // xIELU
     std::array<float, LLAMA_MAX_LAYERS> xielu_alpha_n;
     std::array<float, LLAMA_MAX_LAYERS> xielu_alpha_p;

@@ -7636,6 +7636,14 @@ class Gemma4Model(Gemma3Model):
 
             logger.info(f"CLR: wrote per-layer KV types (K: {n_k_custom} layers, V: {n_v_custom} layers)")
 
+        # CLR: Random Rotation (RR) for KV cache compression
+        rr_enabled = kv_compression.get("rr_enabled", False)
+        rr_seed = kv_compression.get("rr_seed", 42)
+        if rr_enabled:
+            self.gguf_writer.add_bool(gguf.Keys.CLR.RR_ENABLED, True)
+            self.gguf_writer.add_uint32(gguf.Keys.CLR.RR_SEED, rr_seed)
+            logger.info(f"CLR: RR enabled (seed={rr_seed})")
+
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         # full layer uses "proportional" rope with partial_rotary_factor=0.25
         # the expected ordering is cc000000ss000000 (c = cos, s = sin, 0 = unrotated),

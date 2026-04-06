@@ -347,6 +347,8 @@ enum llm_kv {
     LLM_KV_CLR_DEAD_HEAD_MASK,
     LLM_KV_CLR_KV_K_TYPES,
     LLM_KV_CLR_KV_V_TYPES,
+    LLM_KV_CLR_RR_ENABLED,
+    LLM_KV_CLR_RR_SEED,
 };
 
 enum llm_tensor {

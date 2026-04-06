@@ -336,6 +336,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_CLR_DEAD_HEAD_MASK,    "%s.clr.dead_head_mask" },
     { LLM_KV_CLR_KV_K_TYPES,        "%s.clr.kv_k_types"    },
     { LLM_KV_CLR_KV_V_TYPES,        "%s.clr.kv_v_types"    },
+    { LLM_KV_CLR_RR_ENABLED,        "%s.clr.rr_enabled"    },
+    { LLM_KV_CLR_RR_SEED,           "%s.clr.rr_seed"       },
 
     // deprecated
     { LLM_KV_TOKENIZER_PREFIX_ID, "tokenizer.ggml.prefix_token_id" },

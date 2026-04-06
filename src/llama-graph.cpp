@@ -456,6 +456,10 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     if (self_v_rot) {
         mctx->set_input_v_rot(self_v_rot);
     }
+
+    if (self_v_rot_inv) {
+        mctx->set_input_v_rot_inv(self_v_rot_inv);
+    }
 }
 
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
@@ -510,6 +514,10 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
 
     if (self_v_rot) {
         mctx->get_base()->set_input_v_rot(self_v_rot);
+    }
+
+    if (self_v_rot_inv) {
+        mctx->get_base()->set_input_v_rot_inv(self_v_rot_inv);
     }
 }
 
@@ -573,6 +581,10 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     if (inp_attn->self_v_rot) {
         mctx->get_attn()->set_input_v_rot(inp_attn->self_v_rot);
+    }
+
+    if (inp_attn->self_v_rot_inv) {
+        mctx->get_attn()->set_input_v_rot_inv(inp_attn->self_v_rot_inv);
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
@@ -679,6 +691,10 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
 
     if (inp_attn->self_v_rot) {
         attn_ctx->get_base()->set_input_v_rot(inp_attn->self_v_rot);
+    }
+
+    if (inp_attn->self_v_rot_inv) {
+        attn_ctx->get_base()->set_input_v_rot_inv(inp_attn->self_v_rot_inv);
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
@@ -2057,8 +2073,9 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_kq_mask_cnv = cparams.flash_attn ? ggml_cast(ctx0, inp->self_kq_mask, GGML_TYPE_F16) : inp->self_kq_mask;
     }
 
-    inp->self_k_rot = mctx_cur->build_input_k_rot(ctx0);
-    inp->self_v_rot = mctx_cur->build_input_v_rot(ctx0);
+    inp->self_k_rot     = mctx_cur->build_input_k_rot(ctx0);
+    inp->self_v_rot     = mctx_cur->build_input_v_rot(ctx0);
+    inp->self_v_rot_inv = mctx_cur->build_input_v_rot_inv(ctx0);
 
     return inp;
 }
@@ -2121,7 +2138,11 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
     cb(cur, "kqv_out", il);
 
-    if (inp->self_v_rot) {
+    if (inp->self_v_rot_inv) {
+        // CLR RR: use explicit inverse rotation (Pi^T) for V output
+        cur = ggml_mul_mat_aux(ctx0, cur, inp->self_v_rot_inv);
+    } else if (inp->self_v_rot) {
+        // Hadamard: H^2 = I, so same matrix is its own inverse
         cur = ggml_mul_mat_aux(ctx0, cur, inp->self_v_rot);
     }
 
@@ -2285,7 +2306,11 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
     cb(cur, "kqv_out", il);
 
-    if (inp->self_v_rot) {
+    if (inp->self_v_rot_inv) {
+        // CLR RR: use explicit inverse rotation (Pi^T) for V output
+        cur = ggml_mul_mat_aux(ctx0, cur, inp->self_v_rot_inv);
+    } else if (inp->self_v_rot) {
+        // Hadamard: H^2 = I, so same matrix is its own inverse
         cur = ggml_mul_mat_aux(ctx0, cur, inp->self_v_rot);
     }
 
@@ -2385,8 +2410,9 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_kq_mask_swa_cnv = cparams.flash_attn ? ggml_cast(ctx0, inp->self_kq_mask_swa, GGML_TYPE_F16) : inp->self_kq_mask_swa;
     }
 
-    inp->self_k_rot = mctx_cur->get_base()->build_input_k_rot(ctx0);
-    inp->self_v_rot = mctx_cur->get_base()->build_input_v_rot(ctx0);
+    inp->self_k_rot     = mctx_cur->get_base()->build_input_k_rot(ctx0);
+    inp->self_v_rot     = mctx_cur->get_base()->build_input_v_rot(ctx0);
+    inp->self_v_rot_inv = mctx_cur->get_base()->build_input_v_rot_inv(ctx0);
 
     return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));
 }
