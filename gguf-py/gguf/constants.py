@@ -358,6 +358,8 @@ class Keys:
     class CLR:
         TAU                          = "{arch}.clr.tau"
         DEAD_HEAD_MASK               = "{arch}.clr.dead_head_mask"
+        KV_K_TYPES                   = "{arch}.clr.kv_k_types"
+        KV_V_TYPES                   = "{arch}.clr.kv_v_types"
 
 
 #
@@ -4211,6 +4213,8 @@ KEY_KDA_HEAD_DIM       = Keys.KDA.HEAD_DIM
 # CLR (Coherence Lattice Runtime)
 KEY_CLR_TAU             = Keys.CLR.TAU
 KEY_CLR_DEAD_HEAD_MASK  = Keys.CLR.DEAD_HEAD_MASK
+KEY_CLR_KV_K_TYPES      = Keys.CLR.KV_K_TYPES
+KEY_CLR_KV_V_TYPES      = Keys.CLR.KV_V_TYPES
 
 # tokenization
 KEY_TOKENIZER_MODEL      = Keys.Tokenizer.MODEL

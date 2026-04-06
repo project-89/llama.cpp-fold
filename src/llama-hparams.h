@@ -200,6 +200,11 @@ struct llama_hparams {
     std::array<uint32_t, LLAMA_MAX_LAYERS> clr_dead_head_mask;  // per-layer bitmask of dead heads (bit i = head i is dead)
     bool     clr_has_dead_heads = false;  // true if any dead head mask is non-zero
 
+    // CLR per-layer KV cache types (0 = use global type_k/type_v)
+    std::array<int32_t, LLAMA_MAX_LAYERS> clr_kv_k_type;  // ggml_type values per layer
+    std::array<int32_t, LLAMA_MAX_LAYERS> clr_kv_v_type;  // ggml_type values per layer
+    bool     clr_has_kv_types = false;  // true if per-layer KV types are specified
+
     // xIELU
     std::array<float, LLAMA_MAX_LAYERS> xielu_alpha_n;
     std::array<float, LLAMA_MAX_LAYERS> xielu_alpha_p;

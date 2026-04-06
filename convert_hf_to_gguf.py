@@ -7524,31 +7524,29 @@ class Gemma4Model(Gemma3Model):
         # CLR (Coherence Lattice Runtime) dead head metadata
         self._write_clr_metadata()
 
-        # CLR: Override head/dim counts for architecturally restructured models.
-        # Instead of per-layer arrays (which ISWA doesn't fully support), we use
-        # scalar head_count with adjusted head_dim to match the restructured weights.
-        # Dead heads removed → fewer heads, but we absorb it into head_dim for full-attn.
+        # CLR: Override head counts for architecturally restructured models.
+        # Use per-layer arrays for head_count/head_count_kv.
+        # KEEP key_length/value_length at original values (512/256) — do NOT change head_dim.
+        # The n_embd_head_k_full default (n_embd/n_head()) will be wrong but gets overridden
+        # by the explicit key_length GGUF key that the parent class already wrote.
         clr_path = self.dir_model / "clr_restructure.json"
         if clr_path.exists():
-            import json
-            clr = json.loads(clr_path.read_text())
+            import json as _json
+            clr = _json.loads(clr_path.read_text())
             if clr.get("restructured") and clr.get("architectural"):
                 n_live_q = clr.get("n_live_q_sliding", 4)
                 n_live_kv = clr.get("n_live_kv_sliding", 1)
-                # Reframe: global n_head = n_live_q, adjust full-attn head_dim accordingly
-                # Original: 8 heads × 512d = 4096 (full-attn)
-                # New:      4 heads × 1024d = 4096 (same total, fewer heads, bigger dim)
-                new_head_dim_full = (self.hparams["num_attention_heads"] * head_dim_full) // n_live_q
-                new_head_dim_swa = head_dim_swa  # unchanged: 4*256=1024
-                self.gguf_writer.add_head_count(n_live_q)
-                self.gguf_writer.add_head_count_kv(n_live_kv)
-                self.gguf_writer.add_key_length(new_head_dim_full)
-                self.gguf_writer.add_value_length(new_head_dim_full)
-                # Recompute n_rot for the new full-attn head_dim
-                n_rot_full_new = int(new_head_dim_full)
-                self.gguf_writer.add_rope_dimension_count(n_rot_full_new)
-                logger.info(f"CLR: architectural restructure — n_head={n_live_q}, n_kv={n_live_kv}, "
-                           f"head_dim_full={new_head_dim_full}, head_dim_swa={new_head_dim_swa}")
+                n_orig_q = self.hparams["num_attention_heads"]
+                n_orig_kv = self.hparams["num_key_value_heads"]
+                restructured_set = set(clr.get("sliding_layers_restructured", []))
+                # Per-layer arrays: reduced ONLY for actually restructured layers
+                q_arr = [n_live_q if il in restructured_set else n_orig_q for il in range(self.block_count)]
+                kv_arr = [n_live_kv if il in restructured_set else n_orig_kv for il in range(self.block_count)]
+                self.gguf_writer.add_head_count(q_arr)
+                self.gguf_writer.add_head_count_kv(kv_arr)
+                # Do NOT override key_length/value_length — keep original 512/256
+                logger.info(f"CLR: per-layer head counts: sliding={n_live_q}Q/{n_live_kv}KV, "
+                           f"full-attn={n_orig_q}Q/{n_orig_kv}KV (head_dims unchanged)")
 
     def _write_clr_metadata(self) -> None:
         """Read CLR pruning metadata and write dead head masks to GGUF."""
@@ -7568,9 +7566,6 @@ class Gemma4Model(Gemma3Model):
             hooks = json.load(f)
 
         dead_heads = hooks.get("coherence", {}).get("dead_heads", {})
-        if not dead_heads:
-            logger.info("CLR: no dead_heads found in runtime_hooks.json")
-            return
 
         n_layer = self.block_count
 
@@ -7586,10 +7581,8 @@ class Gemma4Model(Gemma3Model):
             masks.append(mask)
             total_dead += len(layer_dead)
 
-        if total_dead == 0:
-            return
-
-        self.gguf_writer.add_clr_dead_head_mask(masks)
+        if total_dead > 0:
+            self.gguf_writer.add_clr_dead_head_mask(masks)
 
         # Read tau from clr_meta.json if available
         if meta_path.exists():
@@ -7599,7 +7592,49 @@ class Gemma4Model(Gemma3Model):
             if tau > 0:
                 self.gguf_writer.add_clr_tau(tau)
 
-        logger.info(f"CLR: wrote dead head masks for {n_layer} layers ({total_dead} total dead heads)")
+        if total_dead > 0:
+            logger.info(f"CLR: wrote dead head masks for {n_layer} layers ({total_dead} total dead heads)")
+
+        # CLR: per-layer KV cache quantization types
+        kv_compression = hooks.get("kv_compression", {})
+        per_layer_k_bits = kv_compression.get("per_layer_k_bits", {})
+        per_layer_v_bits = kv_compression.get("per_layer_v_bits", {})
+
+        if per_layer_k_bits or per_layer_v_bits:
+            # Map bit widths to ggml_type values:
+            #   8 bits -> GGML_TYPE_Q8_0 (8)
+            #   4 bits -> GGML_TYPE_Q4_0 (2)
+            #   3 bits -> GGML_TYPE_Q4_0 (2, closest supported)
+            #   2 bits -> GGML_TYPE_Q4_0 (2, minimum supported)
+            def bits_to_ggml_type(bits: int) -> int:
+                if bits >= 8:
+                    return 8   # GGML_TYPE_Q8_0
+                else:
+                    return 2   # GGML_TYPE_Q4_0
+
+            k_types = [0] * n_layer  # 0 = use global default
+            v_types = [0] * n_layer
+            n_k_custom = 0
+            n_v_custom = 0
+
+            for layer_str, bits in per_layer_k_bits.items():
+                il = int(layer_str)
+                if 0 <= il < n_layer:
+                    k_types[il] = bits_to_ggml_type(bits)
+                    n_k_custom += 1
+
+            for layer_str, bits in per_layer_v_bits.items():
+                il = int(layer_str)
+                if 0 <= il < n_layer:
+                    v_types[il] = bits_to_ggml_type(bits)
+                    n_v_custom += 1
+
+            if n_k_custom > 0:
+                self.gguf_writer.add_clr_kv_k_types(k_types)
+            if n_v_custom > 0:
+                self.gguf_writer.add_clr_kv_v_types(v_types)
+
+            logger.info(f"CLR: wrote per-layer KV types (K: {n_k_custom} layers, V: {n_v_custom} layers)")
 
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         # full layer uses "proportional" rope with partial_rotary_factor=0.25

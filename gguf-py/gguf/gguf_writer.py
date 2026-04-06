@@ -956,6 +956,12 @@ class GGUFWriter:
     def add_clr_dead_head_mask(self, value: Sequence[int]) -> None:
         self.add_array(Keys.CLR.DEAD_HEAD_MASK.format(arch=self.arch), value)
 
+    def add_clr_kv_k_types(self, value: Sequence[int]) -> None:
+        self.add_array(Keys.CLR.KV_K_TYPES.format(arch=self.arch), value)
+
+    def add_clr_kv_v_types(self, value: Sequence[int]) -> None:
+        self.add_array(Keys.CLR.KV_V_TYPES.format(arch=self.arch), value)
+
     def add_pooling_type(self, value: PoolingType) -> None:
         self.add_uint32(Keys.LLM.POOLING_TYPE.format(arch=self.arch), value.value)
 

@@ -345,6 +345,8 @@ enum llm_kv {
     // CLR (Coherence Lattice Runtime) inference optimization
     LLM_KV_CLR_TAU,
     LLM_KV_CLR_DEAD_HEAD_MASK,
+    LLM_KV_CLR_KV_K_TYPES,
+    LLM_KV_CLR_KV_V_TYPES,
 };
 
 enum llm_tensor {

@@ -194,8 +194,20 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        // CLR: use per-layer KV types if available, otherwise fall back to global
+        ggml_type layer_type_k = type_k;
+        ggml_type layer_type_v = type_v;
+        if (hparams.clr_has_kv_types) {
+            if (hparams.clr_kv_k_type[il] != 0) {
+                layer_type_k = static_cast<ggml_type>(hparams.clr_kv_k_type[il]);
+            }
+            if (hparams.clr_kv_v_type[il] != 0) {
+                layer_type_v = static_cast<ggml_type>(hparams.clr_kv_v_type[il]);
+            }
+        }
+
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, layer_type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, layer_type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_k_l%d", il);
         has_v && ggml_format_name(v, "cache_v_l%d", il);
@@ -262,10 +274,28 @@ llama_kv_cache::llama_kv_cache(
         const size_t memory_size_k = size_k_bytes();
         const size_t memory_size_v = size_v_bytes();
 
-        LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n", __func__,
-                (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
-                ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
-                ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
+        if (hparams.clr_has_kv_types) {
+            LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs), K (mixed): %7.2f MiB, V (mixed): %7.2f MiB\n", __func__,
+                    (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
+                    (float)memory_size_k / (1024.0f * 1024.0f),
+                    (float)memory_size_v / (1024.0f * 1024.0f));
+
+            // estimate savings vs uniform type_k/type_v
+            const size_t uniform_k = (size_t) layers.size() * ggml_row_size(type_k, hparams.n_embd_k_gqa()) * kv_size * n_stream;
+            const size_t uniform_v = (size_t) layers.size() * ggml_row_size(type_v, hparams.n_embd_v_gqa()) * kv_size * n_stream;
+            const size_t uniform_total = uniform_k + uniform_v;
+            const size_t actual_total  = memory_size_k + memory_size_v;
+            if (uniform_total > 0) {
+                const float savings_pct = 100.0f * (1.0f - (float)actual_total / (float)uniform_total);
+                LLAMA_LOG_INFO("%s: CLR: KV cache using per-layer types (estimated %.1f%% memory savings vs uniform %s/%s)\n",
+                        __func__, savings_pct, ggml_type_name(type_k), ggml_type_name(type_v));
+            }
+        } else {
+            LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n", __func__,
+                    (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
+                    ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
+                    ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
+        }
     }
 
     const char * LLAMA_ATTN_ROT_DISABLE = getenv("LLAMA_ATTN_ROT_DISABLE");
@@ -274,14 +304,20 @@ llama_kv_cache::llama_kv_cache(
         LLAMA_LOG_WARN("%s: attention rotation force disabled (LLAMA_ATTN_ROT_DISABLE)\n", __func__);
     }
 
+    // CLR: when per-layer KV types vary, disable attention rotation optimizations
+    // because they assume uniform quantization across all layers
+    const bool clr_kv_types_vary = hparams.clr_has_kv_types;
+
     attn_rot_k =
         !attn_rot_disable &&
+        !clr_kv_types_vary &&
         ggml_is_quantized(type_k) &&
         !hparams.is_n_embd_k_gqa_variable() &&
         hparams.n_embd_head_k() % 64 == 0;
 
     attn_rot_v =
         !attn_rot_disable &&
+        !clr_kv_types_vary &&
         ggml_is_quantized(type_v) &&
         !hparams.is_n_embd_v_gqa_variable() &&
         hparams.n_embd_head_v() % 64 == 0;

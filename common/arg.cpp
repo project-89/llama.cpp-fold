@@ -1357,6 +1357,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CLR"));
     add_opt(common_arg(
+        {"--clr-kv"},
+        "enable CLR per-layer KV cache quantization types from GGUF metadata",
+        [](common_params & params) {
+            params.clr_enabled = true;
+            params.clr_kv_enabled = true;
+        }
+    ).set_env("LLAMA_ARG_CLR_KV"));
+    add_opt(common_arg(
         {"-p", "--prompt"}, "PROMPT",
         "prompt to start generation with; for system message, use -sys",
         [](common_params & params, const std::string & value) {

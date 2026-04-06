@@ -2614,6 +2614,27 @@ void llama_model::load_hparams(llama_model_loader & ml) {
             }
         }
     }
+
+    // CLR per-layer KV cache types
+    std::fill(hparams.clr_kv_k_type.begin(), hparams.clr_kv_k_type.end(), 0);
+    std::fill(hparams.clr_kv_v_type.begin(), hparams.clr_kv_v_type.end(), 0);
+    hparams.clr_has_kv_types = false;
+    if (ml.get_arr(LLM_KV_CLR_KV_K_TYPES, hparams.clr_kv_k_type, false)) {
+        hparams.clr_has_kv_types = true;
+        int n_custom = 0;
+        for (uint32_t il = 0; il < hparams.n_layer; il++) {
+            if (hparams.clr_kv_k_type[il] != 0) n_custom++;
+        }
+        LLAMA_LOG_INFO("%s: CLR: per-layer K cache types for %d layers\n", __func__, n_custom);
+    }
+    if (ml.get_arr(LLM_KV_CLR_KV_V_TYPES, hparams.clr_kv_v_type, false)) {
+        hparams.clr_has_kv_types = true;
+        int n_custom = 0;
+        for (uint32_t il = 0; il < hparams.n_layer; il++) {
+            if (hparams.clr_kv_v_type[il] != 0) n_custom++;
+        }
+        LLAMA_LOG_INFO("%s: CLR: per-layer V cache types for %d layers\n", __func__, n_custom);
+    }
 }
 
 void llama_model::load_vocab(llama_model_loader & ml) {
@@ -8176,6 +8197,16 @@ void llama_model::print_info() const {
         }
         LLAMA_LOG_INFO("%s: clr_tau               = %.4f\n",   __func__, hparams.clr_tau);
         LLAMA_LOG_INFO("%s: clr_dead_heads        = %d (in %d layers)\n", __func__, total_dead, layers_with_dead);
+    }
+
+    if (hparams.clr_has_kv_types) {
+        int n_k_custom = 0, n_v_custom = 0;
+        for (uint32_t il = 0; il < hparams.n_layer; il++) {
+            if (hparams.clr_kv_k_type[il] != 0) n_k_custom++;
+            if (hparams.clr_kv_v_type[il] != 0) n_v_custom++;
+        }
+        LLAMA_LOG_INFO("%s: clr_kv_types          = K: %d layers, V: %d layers with per-layer types\n",
+                __func__, n_k_custom, n_v_custom);
     }
 
     LLAMA_LOG_INFO("%s: model type            = %s\n",     __func__, type_name().c_str());

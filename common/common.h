@@ -545,6 +545,7 @@ struct common_params {
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
 
     bool clr_enabled       = false; // enable CLR (Coherence Lattice Runtime) inference optimizations
+    bool clr_kv_enabled    = false; // enable CLR per-layer KV cache quantization types
     bool single_turn       = false; // single turn chat conversation
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
