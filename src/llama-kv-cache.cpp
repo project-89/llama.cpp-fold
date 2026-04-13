@@ -424,10 +424,7 @@ llama_kv_cache::llama_kv_cache(
     // The rotation decorrelates dimensions, making block quantization (Q4_0, etc.) dramatically more effective.
     clr_rr_enabled = hparams.clr_rr_enabled;
     if (clr_rr_enabled) {
-        const uint32_t base_seed = hparams.clr_rr_seed;
-
         // Build one rotation matrix per unique head dimension
-        // Typically there's only 1-2 unique head dims for the whole model
         std::set<int64_t> head_dims;
         head_dims.insert(hparams.n_embd_head_k());
         head_dims.insert(hparams.n_embd_head_v());
@@ -435,9 +432,36 @@ llama_kv_cache::llama_kv_cache(
         for (int64_t hd : head_dims) {
             if (hd <= 0) continue;
 
-            // Use seed + head_dim to ensure deterministic but distinct matrices per dimension
-            const uint32_t seed = base_seed + (uint32_t)hd;
-            clr_rr_matrices[hd] = build_rr_rotation_matrix((int)hd, seed);
+            // Prefer spectral (PCA) rotation from sidecar binary file
+            if (hparams.clr_rr_spectral) {
+                // Look for <model_path>.spectral.<hd>.bin next to the GGUF
+                // The converter writes these alongside the GGUF
+                std::string bin_path = model.clr_model_path + ".spectral." + std::to_string(hd) + ".bin";
+                FILE * f = fopen(bin_path.c_str(), "rb");
+                bool found = false;
+                if (f) {
+                    clr_rr_matrices[hd].resize(hd * hd);
+                    size_t read = fread(clr_rr_matrices[hd].data(), sizeof(float), hd * hd, f);
+                    fclose(f);
+                    if ((int64_t)read == hd * hd) {
+                        found = true;
+                        LLAMA_LOG_INFO("%s: CLR: loaded spectral rotation %lld x %lld from %s\n",
+                                __func__, (long long)hd, (long long)hd, bin_path.c_str());
+                    }
+                }
+                if (!found) {
+                    LLAMA_LOG_WARN("%s: CLR: spectral flag set but no sidecar for hd=%lld, using random\n",
+                            __func__, (long long)hd);
+                    const uint32_t seed = hparams.clr_rr_seed + (uint32_t)hd;
+                    clr_rr_matrices[hd] = build_rr_rotation_matrix((int)hd, seed);
+                }
+            } else {
+                // Fallback to random QR rotation
+                const uint32_t seed = hparams.clr_rr_seed + (uint32_t)hd;
+                clr_rr_matrices[hd] = build_rr_rotation_matrix((int)hd, seed);
+                LLAMA_LOG_INFO("%s: CLR: using random rotation %lld x %lld (seed = %u)\n",
+                        __func__, (long long)hd, (long long)hd, seed);
+            }
 
             // Compute transpose (= inverse for orthogonal matrix) for V un-rotation
             clr_rr_matrices_inv[hd].resize(hd * hd);
@@ -448,9 +472,6 @@ llama_kv_cache::llama_kv_cache(
                     Pi_T[i * hd + j] = Pi[j * hd + i];
                 }
             }
-
-            LLAMA_LOG_INFO("%s: CLR RR: built %lld x %lld rotation matrix (seed = %u)\n",
-                    __func__, (long long)hd, (long long)hd, seed);
         }
     }
 

@@ -512,6 +512,27 @@ struct llama_model {
     llama_hparams hparams = {};
     llama_vocab   vocab;
 
+    // CLR: Spectral rotation matrices for KV cache compression (SpectralQuant)
+    std::unordered_map<int64_t, std::vector<float>> clr_spectral_matrices;
+    std::string clr_model_path;  // path to GGUF file (for sidecar file loading)
+
+    // CLR: TriAttention trigonometric centers for self-speculative decoding
+    // Per-head Q centers in pre-RoPE complex space. For concentrated heads (R > threshold),
+    // attention logits ≈ Σ_f amp[f] * cos(ω_f * Δ + phase[f]) — a function of distance only.
+    // Reference: TriAttention (Mao et al., 2025) + CLR BKT framework.
+    struct trig_head_info {
+        float R;                     // Mean Resultant Length (concentration metric)
+        bool  use_trig;              // R > threshold → use trig approximation in draft
+        std::vector<float> amp;      // ||E[q_f]|| per frequency band
+        std::vector<float> phase;    // arg(E[q_f]) per frequency band
+    };
+    // Key: layer * max_heads + head_idx
+    std::unordered_map<int, trig_head_info> clr_trig_heads;
+    bool clr_trig_enabled = false;
+    float clr_trig_threshold = 0.90f;  // R threshold for trig approximation
+    int clr_trig_n_concentrated = 0;   // number of heads using trig
+    mutable bool clr_draft_mode = false;  // mutable: toggled during self-speculative decode
+
     // for classifier models
     std::vector<std::string> classifier_labels;
 

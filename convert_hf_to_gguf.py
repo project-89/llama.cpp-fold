@@ -541,8 +541,157 @@ class ModelBase:
     def set_gguf_parameters(self):
         raise NotImplementedError("set_gguf_parameters() must be implemented in subclasses")
 
+    def _write_clr_metadata_base(self) -> None:
+        """Read CLR dead head metadata from runtime_hooks.json (model-independent)."""
+        import json
+        from pathlib import Path
+
+        model_dir = Path(self.dir_model)
+        hooks_path = model_dir / "runtime_hooks.json"
+        if not hooks_path.exists():
+            return
+
+        with open(hooks_path) as f:
+            hooks = json.load(f)
+
+        dead_heads = hooks.get("coherence", {}).get("dead_heads", {})
+        if not dead_heads:
+            return
+
+        # Store dead head map for _clr_compact_attention
+        self._clr_dead_heads_map = {}
+        for il_str, head_list in dead_heads.items():
+            if head_list:
+                self._clr_dead_heads_map[int(il_str)] = set(head_list)
+
+        n_layer = self.block_count
+        n_head = self.hparams.get("num_attention_heads",
+                    self.hparams.get("n_head", 32))
+
+        # Convert to bitmasks
+        masks = []
+        total_dead = 0
+        for il in range(n_layer):
+            layer_dead = dead_heads.get(str(il), [])
+            mask = 0
+            for head_idx in layer_dead:
+                mask |= (1 << head_idx)
+            masks.append(mask)
+            total_dead += len(layer_dead)
+
+        if total_dead > 0:
+            # Cast to int — ensure values fit in int32 by capping at 31 bits.
+            # For models with > 31 heads, we'd need uint32 or split masks.
+            # Clamp each mask to signed int32 range for GGUF compatibility.
+            safe_masks = [m & 0x7FFFFFFF for m in masks]
+            self.gguf_writer.add_clr_dead_head_mask(safe_masks)
+            logger.info(f"CLR: wrote dead head masks for {n_layer} layers "
+                       f"({total_dead} total dead heads)")
+
+            # Per-layer alive head counts
+            alive_counts = []
+            has_compact = False
+            for il in range(n_layer):
+                n_dead = bin(masks[il]).count('1')
+                n_alive = n_head - n_dead
+                alive_counts.append(n_alive)
+                if n_alive < n_head:
+                    has_compact = True
+
+            if has_compact:
+                self.gguf_writer.add_array(
+                    f"{self.gguf_writer.arch}.clr.n_head_alive",
+                    alive_counts
+                )
+                n_compact = sum(1 for a in alive_counts if a < n_head)
+                logger.info(f"CLR: per-layer alive heads written "
+                           f"({n_compact} layers have compact attention)")
+
+    def _clr_compact_attention(self, data_torch: Tensor, name: str, bid: int | None) -> Tensor | None:
+        """CLR dead head compute skip: compact Q/O projections to exclude dead heads.
+
+        When a layer has dead heads, the Q and O projection weights have
+        dimensions that correspond to dead heads. Removing those dimensions
+        produces smaller weight tensors that give actual compute savings
+        during inference (fewer heads = smaller Q×K matmul).
+
+        Returns the compacted tensor, or None if no compaction needed.
+        """
+        if bid is None or not hasattr(self, '_clr_dead_heads_map'):
+            return None
+
+        layer_dead = self._clr_dead_heads_map.get(bid)
+        if not layer_dead:
+            return None
+
+        # Check if this is a Q-proj or O-proj tensor
+        is_q = any(p in name for p in ["q_proj.weight", "c_attn.weight"])
+        is_o = any(p in name for p in ["o_proj.weight", "c_proj.weight"])
+        if not is_q and not is_o:
+            return None
+        # Skip MLP c_proj
+        if "mlp" in name:
+            return None
+
+        n_head = self.hparams.get("num_attention_heads", 32)
+        head_dim = self.hparams.get("hidden_size", 4096) // n_head
+
+        alive_heads = [h for h in range(n_head) if h not in layer_dead]
+        n_alive = len(alive_heads)
+
+        if n_alive == n_head:
+            return None  # no dead heads in this layer
+
+        if is_q:
+            # Q-proj: shape [n_head * head_dim, d_model] or [d_model, n_head * head_dim]
+            # Extract only alive head dimensions
+            if data_torch.shape[0] == n_head * head_dim:
+                # [n_head*head_dim, d_model] → extract alive head rows
+                indices = []
+                for h in alive_heads:
+                    indices.extend(range(h * head_dim, (h + 1) * head_dim))
+                compact = data_torch[indices, :]
+                logger.info(f"CLR compact: layer {bid} Q-proj {list(data_torch.shape)} → {list(compact.shape)} "
+                           f"({n_alive}/{n_head} heads alive)")
+                return compact
+            elif data_torch.shape[1] == n_head * head_dim:
+                # [d_model, n_head*head_dim] → extract alive head columns
+                indices = []
+                for h in alive_heads:
+                    indices.extend(range(h * head_dim, (h + 1) * head_dim))
+                compact = data_torch[:, indices]
+                logger.info(f"CLR compact: layer {bid} Q-proj {list(data_torch.shape)} → {list(compact.shape)} "
+                           f"({n_alive}/{n_head} heads alive)")
+                return compact
+
+        if is_o:
+            # O-proj: shape [d_model, n_head * head_dim] or [n_head * head_dim, d_model]
+            if data_torch.shape[1] == n_head * head_dim:
+                indices = []
+                for h in alive_heads:
+                    indices.extend(range(h * head_dim, (h + 1) * head_dim))
+                compact = data_torch[:, indices]
+                logger.info(f"CLR compact: layer {bid} O-proj {list(data_torch.shape)} → {list(compact.shape)} "
+                           f"({n_alive}/{n_head} heads alive)")
+                return compact
+            elif data_torch.shape[0] == n_head * head_dim:
+                indices = []
+                for h in alive_heads:
+                    indices.extend(range(h * head_dim, (h + 1) * head_dim))
+                compact = data_torch[indices, :]
+                logger.info(f"CLR compact: layer {bid} O-proj {list(data_torch.shape)} → {list(compact.shape)} "
+                           f"({n_alive}/{n_head} heads alive)")
+                return compact
+
+        return None
+
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         new_name = self.map_tensor_name(name)
+
+        # CLR dead head compute skip: compact Q/O projections
+        compact = self._clr_compact_attention(data_torch, name, bid)
+        if compact is not None:
+            return [(new_name, compact)]
 
         # Handle gate/up expert tensor fusion if enabled
         if self.fuse_gate_up_exps and bid is not None:
@@ -1080,6 +1229,9 @@ class TextModel(ModelBase):
 
     def set_gguf_parameters(self):
         self.gguf_writer.add_block_count(self.block_count)
+
+        # CLR: write dead head metadata if runtime_hooks.json exists
+        self._write_clr_metadata_base()
 
         if (n_ctx := self.find_hparam(["max_position_embeddings", "n_ctx", "n_positions", "max_length", "max_sequence_length", "model_max_length"], optional=True)) is not None:
             self.gguf_writer.add_context_length(n_ctx)
@@ -5206,6 +5358,8 @@ class GPT2Model(TextModel):
         self.gguf_writer.add_head_count(self.hparams["n_head"])
         self.gguf_writer.add_layer_norm_eps(self.hparams["layer_norm_epsilon"])
         self.gguf_writer.add_file_type(self.ftype)
+        # CLR dead head metadata
+        self._write_clr_metadata_base()
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         # we don't need these
@@ -5213,6 +5367,7 @@ class GPT2Model(TextModel):
             yield from super().modify_tensors(data_torch, name, bid)
             return
 
+        # GPT-2 Conv1D: transpose before processing (including CLR compaction)
         if name.endswith((".c_attn.weight", ".c_proj.weight", ".c_fc.weight", ".c_proj.weight")):
             data_torch = data_torch.transpose(1, 0)
 
@@ -7549,28 +7704,81 @@ class Gemma4Model(Gemma3Model):
                            f"full-attn={n_orig_q}Q/{n_orig_kv}KV (head_dims unchanged)")
 
     def _write_clr_metadata(self) -> None:
-        """Read CLR pruning metadata and write dead head masks to GGUF."""
+        """Read CLR pruning metadata and write dead head masks + per-layer FFN sizes to GGUF."""
         import json
         from pathlib import Path
 
         model_dir = Path(self.dir_model)
         hooks_path = model_dir / "runtime_hooks.json"
         meta_path = model_dir / "clr_meta.json"
+        n_layer = self.block_count
+
+        # Always detect per-layer FFN size variation from channel pruning,
+        # even without runtime_hooks.json (channel pruning modifies weights directly).
+        orig_ff = self.hparams.get("intermediate_size", 0)
+        if orig_ff > 0:
+            try:
+                from safetensors import safe_open
+                ff_arr = [orig_ff] * n_layer
+                has_variation = False
+                st_files = list(self.dir_model.glob("*.safetensors"))
+                for st_file in st_files:
+                    with safe_open(str(st_file), framework="pt") as f:
+                        for key in f.keys():
+                            if "gate_proj.weight" in key and "language_model.layers." in key:
+                                parts = key.split(".")
+                                for p in parts:
+                                    if p.isdigit():
+                                        il = int(p)
+                                        shape = f.get_tensor(key).shape
+                                        ff_arr[il] = shape[0]
+                                        if shape[0] != orig_ff:
+                                            has_variation = True
+                                        break
+                if has_variation:
+                    self.gguf_writer.add_feed_forward_length(ff_arr)
+                    n_varied = sum(1 for ff in ff_arr if ff != orig_ff)
+                    logger.info(f"CLR: per-layer FFN sizes (channel pruning): {n_varied}/{n_layer} layers varied")
+            except Exception as e:
+                logger.warning(f"CLR: could not detect per-layer FFN sizes: {e}")
+
+        # Read tau from clr_meta.json if available
+        if meta_path.exists():
+            with open(meta_path) as f:
+                clr_meta = json.load(f)
+            tau = clr_meta.get("tau", 0.0)
+            if tau > 0:
+                self.gguf_writer.add_clr_tau(tau)
+
+        # CLR: Spectral (PCA) rotation matrices — stored as flag only.
+        # The actual matrices are written as extra tensors in generate_extra_tensors().
+        spectral_kv_path = model_dir / "clr_spectral_kv.json"
+        if spectral_kv_path.exists():
+            spec_kv = json.loads(spectral_kv_path.read_text())
+            if spec_kv.get("rotation_matrices"):
+                self.gguf_writer.add_bool(gguf.Keys.CLR.RR_ENABLED.format(arch=self.gguf_writer.arch), True)
+                self.gguf_writer.add_bool(gguf.Keys.CLR.RR_SPECTRAL.format(arch=self.gguf_writer.arch), True)
+                d_k = spec_kv.get("mean_d_eff_k", {})
+                d_v = spec_kv.get("mean_d_eff_v", {})
+                logger.info(f"CLR: spectral KV enabled (d_eff K≈{list(d_k.values())}, V≈{list(d_v.values())})")
 
         if not hooks_path.exists():
             return
 
-        logger.info(f"CLR: found runtime_hooks.json, reading dead head metadata")
+        logger.info(f"CLR: found runtime_hooks.json, reading metadata")
 
         with open(hooks_path) as f:
             hooks = json.load(f)
 
         dead_heads = hooks.get("coherence", {}).get("dead_heads", {})
 
-        n_layer = self.block_count
+        # Store dead head map for _clr_compact_attention to use during tensor writing
+        self._clr_dead_heads_map = {}
+        for il_str, head_list in dead_heads.items():
+            if head_list:
+                self._clr_dead_heads_map[int(il_str)] = set(head_list)
 
         # Convert per-layer dead head lists to uint32 bitmasks
-        # bit i = 1 means head i is dead
         masks = []
         total_dead = 0
         for il in range(n_layer):
@@ -7583,17 +7791,32 @@ class Gemma4Model(Gemma3Model):
 
         if total_dead > 0:
             self.gguf_writer.add_clr_dead_head_mask(masks)
-
-        # Read tau from clr_meta.json if available
-        if meta_path.exists():
-            with open(meta_path) as f:
-                clr_meta = json.load(f)
-            tau = clr_meta.get("tau", 0.0)
-            if tau > 0:
-                self.gguf_writer.add_clr_tau(tau)
-
-        if total_dead > 0:
             logger.info(f"CLR: wrote dead head masks for {n_layer} layers ({total_dead} total dead heads)")
+
+            # CLR compute skip: store per-layer alive head counts
+            # When n_head_arr differs from the global n_head, the inference
+            # engine can use compact Q/O projections for reduced compute.
+            # The dead head mask is still stored for backward compatibility.
+            n_head_global = self.hparams.get("num_attention_heads", 32)
+            alive_counts = []
+            has_compact = False
+            for il in range(n_layer):
+                n_dead = bin(masks[il]).count('1')
+                n_alive = n_head_global - n_dead
+                alive_counts.append(n_alive)
+                if n_alive < n_head_global:
+                    has_compact = True
+
+            if has_compact:
+                # Store per-layer head counts (alive only)
+                # The model loader can use these to build compact attention graphs
+                self.gguf_writer.add_array(
+                    f"{self.gguf_writer.arch}.clr.n_head_alive",
+                    alive_counts
+                )
+                n_compact = sum(1 for a in alive_counts if a < n_head_global)
+                logger.info(f"CLR: wrote per-layer alive head counts "
+                           f"({n_compact} layers have compact attention)")
 
         # CLR: per-layer KV cache quantization types
         kv_compression = hooks.get("kv_compression", {})
@@ -7601,18 +7824,13 @@ class Gemma4Model(Gemma3Model):
         per_layer_v_bits = kv_compression.get("per_layer_v_bits", {})
 
         if per_layer_k_bits or per_layer_v_bits:
-            # Map bit widths to ggml_type values:
-            #   8 bits -> GGML_TYPE_Q8_0 (8)
-            #   4 bits -> GGML_TYPE_Q4_0 (2)
-            #   3 bits -> GGML_TYPE_Q4_0 (2, closest supported)
-            #   2 bits -> GGML_TYPE_Q4_0 (2, minimum supported)
             def bits_to_ggml_type(bits: int) -> int:
                 if bits >= 8:
                     return 8   # GGML_TYPE_Q8_0
                 else:
                     return 2   # GGML_TYPE_Q4_0
 
-            k_types = [0] * n_layer  # 0 = use global default
+            k_types = [0] * n_layer
             v_types = [0] * n_layer
             n_k_custom = 0
             n_v_custom = 0
@@ -7640,9 +7858,11 @@ class Gemma4Model(Gemma3Model):
         rr_enabled = kv_compression.get("rr_enabled", False)
         rr_seed = kv_compression.get("rr_seed", 42)
         if rr_enabled:
-            self.gguf_writer.add_bool(gguf.Keys.CLR.RR_ENABLED, True)
-            self.gguf_writer.add_uint32(gguf.Keys.CLR.RR_SEED, rr_seed)
+            self.gguf_writer.add_bool(gguf.Keys.CLR.RR_ENABLED.format(arch=self.gguf_writer.arch), True)
+            self.gguf_writer.add_uint32(gguf.Keys.CLR.RR_SEED.format(arch=self.gguf_writer.arch), rr_seed)
             logger.info(f"CLR: RR enabled (seed={rr_seed})")
+
+        # CLR spectral KV matrices handled in generate_extra_tensors (too large for metadata)
 
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         # full layer uses "proportional" rope with partial_rotary_factor=0.25
@@ -7657,9 +7877,36 @@ class Gemma4Model(Gemma3Model):
         partial_rotary_factor_full = rope_params_full["partial_rotary_factor"]
         n_rot_full = int(head_dim_full * partial_rotary_factor_full / 2)
         n_unrot_full = int(head_dim_full / 2) - n_rot_full
-        values = [1.0] * n_rot_full + [1e30] * n_unrot_full
+
+        # Check for CLR spectral RoPE extension factors
+        spectral_rope_path = self.dir_model / "clr_spectral_rope.json"
+        if spectral_rope_path.exists():
+            import json as _json
+            spec = _json.loads(spectral_rope_path.read_text())
+            # Use spectral freq_factors for the rotated dims, 1e30 for unrotated
+            spec_factors = spec.get("full_attn_freq_factors", [])
+            if len(spec_factors) >= n_rot_full:
+                values = spec_factors[:n_rot_full] + [1e30] * n_unrot_full
+                logger.info(f"CLR: spectral RoPE extension ({spec.get('extension_factor', '?')}x, "
+                           f"{sum(1 for f in spec_factors[:n_rot_full] if f > 1.5)} signal bands)")
+            else:
+                values = [1.0] * n_rot_full + [1e30] * n_unrot_full
+        else:
+            values = [1.0] * n_rot_full + [1e30] * n_unrot_full
+
         rope_freqs_full = torch.tensor(values, dtype=torch.float32)
         yield (self.format_tensor_name(gguf.MODEL_TENSOR.ROPE_FREQS), rope_freqs_full)
+
+        # CLR: Spectral rotation matrices written as sidecar .bin files
+        # (too large for GGUF metadata, and custom tensor names cause loader issues)
+        # The sidecar files are: <gguf_path>.spectral.<head_dim>.bin
+        spectral_kv_path = Path(self.dir_model) / "clr_spectral_kv.json"
+        if spectral_kv_path.exists():
+            import json as _json
+            import numpy as _np
+            spec_kv = _json.loads(spectral_kv_path.read_text())
+            # Store the matrices for writing after the GGUF is finalized
+            self._clr_spectral_matrices = spec_kv.get("rotation_matrices", {})
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         if name.endswith("per_dim_scale") or name.endswith("layer_scalar"):

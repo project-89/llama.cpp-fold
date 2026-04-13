@@ -51,6 +51,11 @@ llm_build_llama<embed>::llm_build_llama(const llama_model & model, const llm_gra
             }
 
             // CLR: zero dead head Q-projection outputs
+            // This masks quality (dead heads produce zero Q → uniform attention → noise)
+            // TODO: For actual compute skip, compact Q to exclude dead heads before
+            // attention computation. Current approach still computes Q×K for dead heads
+            // but with zero Q values, producing zero attention scores.
+            // Projected savings from full skip: 45% less attention compute with 50% dead.
             if (model.layers[il].clr_q_mask) {
                 Qcur = ggml_mul(ctx0, Qcur, model.layers[il].clr_q_mask);
                 cb(Qcur, "Qcur_clr_masked", il);

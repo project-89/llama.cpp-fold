@@ -206,8 +206,12 @@ struct llama_hparams {
     bool     clr_has_kv_types = false;  // true if per-layer KV types are specified
 
     // CLR Random Rotation (RR) for KV cache compression
-    bool     clr_rr_enabled = false;    // true if random rotation is active
+    bool     clr_rr_enabled = false;    // true if rotation is active
     uint32_t clr_rr_seed    = 42;       // seed for deterministic rotation matrix generation
+    bool     clr_rr_spectral = false;   // true if spectral (PCA) rotation matrices are in GGUF
+
+    // CLR Trigonometric Self-Speculative Decoding (TriAttention)
+    bool     clr_trig_enabled = false;  // true if trig centers sidecar was loaded
 
     // xIELU
     std::array<float, LLAMA_MAX_LAYERS> xielu_alpha_n;

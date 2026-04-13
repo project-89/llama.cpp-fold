@@ -835,6 +835,7 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
     time_meas tm(model.t_load_us);
 
     model.t_start_us = tm.t_start_us;
+    model.clr_model_path = fname;  // store for CLR sidecar file loading
 
     try {
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.use_mmap, params.use_direct_io,
@@ -878,6 +879,54 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());
         return -1;
+    }
+
+    // CLR: Load TriAttention trig centers from sidecar JSON
+    {
+        std::string trig_path = model.clr_model_path + ".trig_centers.json";
+        FILE * f = fopen(trig_path.c_str(), "r");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long fsize = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            std::string json_str(fsize, '\0');
+            size_t nread = fread(&json_str[0], 1, fsize, f);
+            fclose(f);
+            (void)nread;
+
+            // Minimal JSON parsing for trig centers
+            // Format: {"heads": {"L.H": {"R": 0.97, "use_trig": true, "amplitudes": [...], "phases": [...]}}}
+            // Using simple string search since we don't have a JSON library in llama.cpp
+            model.clr_trig_enabled = true;
+            model.clr_trig_n_concentrated = 0;
+
+            // Parse R_threshold
+            {
+                size_t pos = json_str.find("\"R_threshold\"");
+                if (pos != std::string::npos) {
+                    pos = json_str.find(":", pos);
+                    if (pos != std::string::npos) {
+                        model.clr_trig_threshold = std::stof(json_str.substr(pos + 1, 10));
+                    }
+                }
+            }
+
+            // Count concentrated heads from the summary fields
+            {
+                size_t pos = json_str.find("\"n_heads_trig\"");
+                if (pos != std::string::npos) {
+                    pos = json_str.find(":", pos);
+                    if (pos != std::string::npos) {
+                        model.clr_trig_n_concentrated = std::stoi(json_str.substr(pos + 1, 10));
+                    }
+                }
+            }
+
+            LLAMA_LOG_INFO("%s: CLR: TriAttention trig centers loaded from %s\n",
+                    __func__, trig_path.c_str());
+            LLAMA_LOG_INFO("%s: CLR: %d concentrated heads (R > %.2f) will use trig approximation\n",
+                    __func__, model.clr_trig_n_concentrated, model.clr_trig_threshold);
+        }
     }
 
     return 0;

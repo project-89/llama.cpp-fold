@@ -837,6 +837,9 @@ const llama_model_loader::llama_tensor_weight * llama_model_loader::get_weight(c
 const llama_model_loader::llama_tensor_weight & llama_model_loader::require_weight(const char * name) const {
     const llama_tensor_weight * weight = get_weight(name);
     if (!weight) {
+        // CLR: If skip NaN check is set, this might be a k_eq_v layer missing attn_v.
+        // Log a backtrace hint for debugging.
+        LLAMA_LOG_ERROR("%s: tensor '%s' not found (check k_eq_v layers)\n", __func__, name);
         throw std::runtime_error(format("%s: tensor '%s' not found", __func__, name));
     }
     return *weight;
@@ -1373,7 +1376,22 @@ void llama_model_loader::get_mapping_range(size_t * first, size_t * last, void *
 }
 
 void llama_model_loader::load_data_for(struct ggml_tensor * cur) const {
-    const auto & w = require_weight(ggml_get_name(cur));
+    // Try to find weight by current name. If not found (e.g., after layer pruning
+    // remapped the name), try the tensor's original name from the weight entry.
+    const llama_tensor_weight * wp = get_weight(ggml_get_name(cur));
+    if (!wp) {
+        // Fallback: search all weights for one with matching tensor pointer
+        for (const auto & kv : weights_map) {
+            if (kv.second.tensor == cur) {
+                wp = &kv.second;
+                break;
+            }
+        }
+    }
+    if (!wp) {
+        throw std::runtime_error(format("%s: tensor '%s' not found", __func__, ggml_get_name(cur)));
+    }
+    const auto & w = *wp;
 
     if (use_mmap) {
         const auto & mapping = mappings.at(w.idx);

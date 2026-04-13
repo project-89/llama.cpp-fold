@@ -349,6 +349,8 @@ enum llm_kv {
     LLM_KV_CLR_KV_V_TYPES,
     LLM_KV_CLR_RR_ENABLED,
     LLM_KV_CLR_RR_SEED,
+    LLM_KV_CLR_RR_SPECTRAL,
+    LLM_KV_CLR_RR_SPECTRAL_MATRIX,
 };
 
 enum llm_tensor {

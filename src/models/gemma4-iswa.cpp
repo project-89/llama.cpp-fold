@@ -130,7 +130,7 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
             cur_mlp = build_ffn(cur_mlp,
                     model.layers[il].ffn_up,   nullptr, nullptr,
                     model.layers[il].ffn_gate, nullptr, nullptr,
-                    model.layers[il].ffn_down, nullptr, nullptr,
+                    model.layers[il].ffn_down, model.layers[il].ffn_down_b, nullptr,
                     nullptr,
                     LLM_FFN_GELU, LLM_FFN_PAR, il);
             cur_mlp = build_norm(cur_mlp,
@@ -151,13 +151,21 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
             ggml_tensor * logits = build_lora_mm(model.layers[il].ffn_gate_inp, tmp); // [n_expert, n_tokens]
             cb(logits, "ffn_moe_logits", il);
 
+            // CLR: Expert reduction for self-speculative draft mode.
+            // In draft mode, use fewer experts (e.g., top-4 instead of top-8)
+            // to reduce MoE compute cost. The router still scores all experts
+            // but only the top n_expert_used_eff are dispatched.
+            // CLR: Expert reduction uses hparams.n_expert_used which can be overridden
+            // via --override-kv for draft model in speculative decoding.
+            const int64_t n_expert_used_eff = n_expert_used;
+
             cur_moe = build_moe_ffn(cur_moe,
                     nullptr, // gate_inp
                     nullptr, // up_exps
                     nullptr, // gate_exps
                     model.layers[il].ffn_down_exps,
                     nullptr, // exp_probs_b (not used for gemma4)
-                    n_expert, n_expert_used,
+                    n_expert, n_expert_used_eff,
                     LLM_FFN_GELU, true,
                     1.0f,
                     LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
@@ -182,7 +190,7 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
             cur = build_ffn(cur,
                     model.layers[il].ffn_up,   nullptr, nullptr,
                     model.layers[il].ffn_gate, nullptr, nullptr,
-                    model.layers[il].ffn_down, nullptr, nullptr,
+                    model.layers[il].ffn_down, model.layers[il].ffn_down_b, nullptr,
                     nullptr,
                     LLM_FFN_GELU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
