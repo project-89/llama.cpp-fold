@@ -362,6 +362,8 @@ class Keys:
         KV_V_TYPES                   = "{arch}.clr.kv_v_types"
         RR_ENABLED                   = "{arch}.clr.rr_enabled"
         RR_SEED                      = "{arch}.clr.rr_seed"
+        RR_SPECTRAL                  = "{arch}.clr.rr_spectral"
+        RR_SPECTRAL_MATRIX           = "{arch}.clr.rr_spectral_matrix"
 
 
 #

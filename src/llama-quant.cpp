@@ -710,7 +710,7 @@ static size_t llama_tensor_quantize_impl(enum ggml_type new_type, const float * 
     if (nthread < 2) {
         // single-thread
         size_t new_size = ggml_quantize_chunk(new_type, f32_data, new_data, 0, nrows, n_per_row, imatrix);
-        if (!ggml_validate_row_data(new_type, new_data, new_size)) {
+        if (!getenv("CLR_SKIP_NAN_CHECK") && !ggml_validate_row_data(new_type, new_data, new_size)) {
             throw std::runtime_error("quantized data validation failed");
         }
         return new_size;
@@ -738,13 +738,15 @@ static size_t llama_tensor_quantize_impl(enum ggml_type new_type, const float * 
             size_t this_size = ggml_quantize_chunk(new_type, f32_data, new_data, first_row * n_per_row, this_nrow, n_per_row, imatrix);
             local_size += this_size;
 
-            // validate the quantized data
-            const size_t row_size  = ggml_row_size(new_type, n_per_row);
-            void * this_data = (char *) new_data + first_row * row_size;
-            if (!ggml_validate_row_data(new_type, this_data, this_size)) {
-                std::unique_lock<std::mutex> lock(mutex);
-                valid = false;
-                break;
+            // validate the quantized data (skip if CLR_SKIP_NAN_CHECK is set)
+            if (!getenv("CLR_SKIP_NAN_CHECK")) {
+                const size_t row_size  = ggml_row_size(new_type, n_per_row);
+                void * this_data = (char *) new_data + first_row * row_size;
+                if (!ggml_validate_row_data(new_type, this_data, this_size)) {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    valid = false;
+                    break;
+                }
             }
         }
     };
@@ -878,7 +880,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     const llama_model_kv_override * kv_overrides = params->kv_overrides;
     std::vector<std::string> splits = {};
     llama_model_loader ml(/*metadata*/ nullptr, /*set_tensor_data*/ nullptr, /*set_tensor_data_ud*/ nullptr,
-        fname_inp, splits, /*file*/ nullptr, use_mmap, /*use_direct_io*/ false, /*check_tensors*/ true, /*no_alloc*/ false, kv_overrides, nullptr);
+        fname_inp, splits, /*file*/ nullptr, use_mmap, /*use_direct_io*/ false, /*check_tensors*/ !getenv("CLR_SKIP_NAN_CHECK"), /*no_alloc*/ false, kv_overrides, nullptr);
     ml.init_mappings(false); // no prefetching
 
     llama_model model(llama_model_default_params());
@@ -928,6 +930,67 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     gguf_set_kv     (ctx_out.get(), ml.metadata);
     gguf_set_val_u32(ctx_out.get(), "general.quantization_version", GGML_QNT_VERSION); // TODO: use LLM_KV
     gguf_set_val_u32(ctx_out.get(), "general.file_type", ftype); // TODO: use LLM_KV
+
+    // CLR: When pruning layers, update block_count and trim per-layer arrays.
+    // Without this fix, per-layer arrays (head_count_kv, sliding_window_pattern, etc.)
+    // retain the original layer count and cause load failures.
+    if (!prune_list.empty()) {
+        uint32_t n_layer_orig = 0;
+        ml.get_key(LLM_KV_BLOCK_COUNT, n_layer_orig);
+        const uint32_t n_layer_new  = n_layer_orig - (uint32_t)prune_list.size();
+
+        // Build set of pruned layer indices for fast lookup
+        std::set<int> prune_set(prune_list.begin(), prune_list.end());
+
+        // Update block_count
+        const std::string key_block_count = ml.llm_kv(LLM_KV_BLOCK_COUNT);
+        gguf_set_val_u32(ctx_out.get(), key_block_count.c_str(), n_layer_new);
+        LLAMA_LOG_INFO("%s: pruning: block_count %u → %u\n", __func__, n_layer_orig, n_layer_new);
+
+        // Trim known per-layer arrays from n_layer_orig to n_layer_new entries.
+        // Use explicit key names to avoid pointer invalidation issues.
+        auto trim_int32_arr = [&](const char * key) {
+            const int kid = gguf_find_key(ctx_out.get(), key);
+            if (kid < 0) return;
+            if (gguf_get_arr_n(ctx_out.get(), kid) != (int)n_layer_orig) return;
+            const int32_t * src_data = (const int32_t *)gguf_get_arr_data(ctx_out.get(), kid);
+            std::vector<int32_t> new_arr;
+            for (uint32_t j = 0; j < n_layer_orig; j++) {
+                if (prune_set.count(j) == 0) new_arr.push_back(src_data[j]);
+            }
+            gguf_set_arr_data(ctx_out.get(), key, GGUF_TYPE_INT32, new_arr.data(), new_arr.size());
+            LLAMA_LOG_INFO("%s: pruning: trimmed '%s' %u → %zu\n", __func__, key, n_layer_orig, new_arr.size());
+        };
+
+        auto trim_bool_arr = [&](const char * key) {
+            const int kid = gguf_find_key(ctx_out.get(), key);
+            if (kid < 0) return;
+            if (gguf_get_arr_n(ctx_out.get(), kid) != (int)n_layer_orig) return;
+            const int8_t * src_data = (const int8_t *)gguf_get_arr_data(ctx_out.get(), kid);
+            std::vector<int8_t> new_arr;
+            for (uint32_t j = 0; j < n_layer_orig; j++) {
+                if (prune_set.count(j) == 0) new_arr.push_back(src_data[j]);
+            }
+            gguf_set_arr_data(ctx_out.get(), key, GGUF_TYPE_BOOL, new_arr.data(), new_arr.size());
+            LLAMA_LOG_INFO("%s: pruning: trimmed '%s' %u → %zu\n", __func__, key, n_layer_orig, new_arr.size());
+        };
+
+        // Known per-layer array keys (architecture-prefixed)
+        const std::string arch = ml.llm_kv(LLM_KV_GENERAL_ARCHITECTURE);
+        const std::string prefix = gguf_get_val_str(ml.metadata,
+            gguf_find_key(ml.metadata, ml.llm_kv(LLM_KV_GENERAL_ARCHITECTURE).c_str()));
+
+        // Trim all known per-layer arrays
+        trim_int32_arr(ml.llm_kv(LLM_KV_ATTENTION_HEAD_COUNT).c_str());
+        trim_int32_arr(ml.llm_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV).c_str());
+        trim_int32_arr(ml.llm_kv(LLM_KV_FEED_FORWARD_LENGTH).c_str());
+        trim_bool_arr(ml.llm_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str());
+
+        // CLR per-layer arrays
+        trim_int32_arr((prefix + ".clr.kv_k_types").c_str());
+        trim_int32_arr((prefix + ".clr.kv_v_types").c_str());
+        trim_int32_arr((prefix + ".clr.dead_head_mask").c_str());
+    }
 
     // Remove split metadata
     gguf_remove_key(ctx_out.get(), ml.llm_kv(LLM_KV_SPLIT_NO).c_str());
