@@ -28,7 +28,12 @@ llm_build_llama<embed>::llm_build_llama(const llama_model & model, const llm_gra
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    // CLR: layer-skip early-exit self-speculative drafter (see gemma4-iswa.cpp).
+    const int64_t n_layer_eff = cparams.clr_n_layer_draft > 0
+        ? (int64_t) cparams.clr_n_layer_draft
+        : n_layer;
+
+    for (int il = 0; il < n_layer_eff; ++il) {
         ggml_tensor * inpSA = inpL;
 
         // norm
@@ -108,7 +113,7 @@ llm_build_llama<embed>::llm_build_llama(const llama_model & model, const llm_gra
             }
             cb(cur, "attn_out", il);
         }
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == n_layer_eff - 1 && inp_out_ids) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }

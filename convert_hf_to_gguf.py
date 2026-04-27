@@ -554,8 +554,11 @@ class ModelBase:
         with open(hooks_path) as f:
             hooks = json.load(f)
 
-        dead_heads = hooks.get("coherence", {}).get("dead_heads", {})
-        if not dead_heads:
+        coherence = hooks.get("coherence", {})
+        dead_heads = coherence.get("dead_heads", {})
+        head_clusters = coherence.get("head_clusters", {})
+        # Either signal triggers metadata processing.
+        if not dead_heads and not head_clusters:
             return
 
         # Store dead head map for _clr_compact_attention
@@ -608,6 +611,39 @@ class ModelBase:
                 n_compact = sum(1 for a in alive_counts if a < n_head)
                 logger.info(f"CLR: per-layer alive heads written "
                            f"({n_compact} layers have compact attention)")
+
+        # ---- CLR PLM head clusters ----
+        # Optional sidecar: per-(layer, head) cluster ID from
+        # plm_analysis.cluster_heads_per_layer (run at compression time).
+        # Stored as a flat uint32 array of length n_layer * MAX_HEADS_PER_LAYER
+        # (=128 in runtime), padded with 0xff for unassigned slots beyond the
+        # actual head count. Runtime side groups head matmuls by cluster for
+        # SIMD-friendly batched compute.
+        head_clusters = hooks.get("coherence", {}).get("head_clusters", {})
+        if head_clusters:
+            MAX_HEADS = 128
+            flat = [0xff] * (n_layer * MAX_HEADS)
+            n_layers_clustered = 0
+            for il_str, head_to_cluster in head_clusters.items():
+                il = int(il_str)
+                if il >= n_layer:
+                    continue
+                k_observed = 0
+                for h_str, cid in head_to_cluster.items():
+                    h = int(h_str)
+                    if h >= MAX_HEADS:
+                        continue
+                    flat[il * MAX_HEADS + h] = int(cid) & 0xff
+                    if int(cid) + 1 > k_observed:
+                        k_observed = int(cid) + 1
+                if k_observed > 1:
+                    n_layers_clustered += 1
+            self.gguf_writer.add_array(
+                f"{self.gguf_writer.arch}.clr.head_cluster",
+                flat,
+            )
+            logger.info(f"CLR: PLM head clusters written "
+                       f"({n_layers_clustered}/{n_layer} layers with k>1)")
 
     def _clr_compact_attention(self, data_torch: Tensor, name: str, bid: int | None) -> Tensor | None:
         """CLR dead head compute skip: compact Q/O projections to exclude dead heads.

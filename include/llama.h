@@ -361,6 +361,14 @@ extern "C" {
         ggml_abort_callback abort_callback;
         void *              abort_callback_data;
 
+        // CLR: layer-skip early-exit self-speculative decoding.
+        // 0 = use full hparams.n_layer (verifier).
+        // >0 = stop the per-layer build loop after this many layers and
+        // apply final norm + lm_head early. Construct a "draft" context with
+        // this set to ~n_layer/2 alongside a normal verifier context.
+        // Frozen at context init (graph reservation pins the loop bound).
+        uint32_t clr_n_layer_draft;
+
         // Keep the booleans together and at the end of the struct to avoid misalignment during copy-by-value.
         bool embeddings;  // if true, extract embeddings (together with logits)
         bool offload_kqv; // offload the KQV ops (including the KV cache) to GPU
@@ -620,6 +628,15 @@ extern "C" {
 
     // Returns the total number of parameters in the model
     LLAMA_API uint64_t llama_model_n_params(const struct llama_model * model);
+
+    // CLR: toggle the model into draft mode for self-speculative decoding.
+    // In draft mode, MoE layers dispatch fewer experts (n_expert_used / 2,
+    // floor 2) to reduce draft compute. The verifier (same model, draft
+    // mode off) runs full top-n_expert_used routing. Used by speculative
+    // decoders to alternate draft and verify forward passes on a single
+    // model instance. No-op for non-MoE models.
+    LLAMA_API void llama_model_set_clr_draft_mode(struct llama_model * model, bool draft);
+    LLAMA_API bool llama_model_get_clr_draft_mode(const struct llama_model * model);
 
     // Returns true if the model contains an encoder that requires llama_encode() call
     LLAMA_API bool llama_model_has_encoder(const struct llama_model * model);

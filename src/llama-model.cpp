@@ -324,6 +324,13 @@ struct llama_model::impl {
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
+    // CLR: clr_draft_mode stays false at construction. It can be toggled
+    // post-load via llama_model_set_clr_draft_mode(), but be aware: changing
+    // it after llama_context graph_reserve() will crash on tensor view
+    // assertion in build_moe_ffn. Graph allocation pins n_expert_used.
+    // Real expert-reduction self-spec requires either (a) two contexts
+    // sized for different n_expert_used, or (b) a kernel-level top-k
+    // override that doesn't change tensor layout.
 }
 
 llama_model::~llama_model() {
@@ -2611,6 +2618,57 @@ void llama_model::load_hparams(llama_model_loader & ml) {
             if (hparams.clr_dead_head_mask[il] != 0) {
                 hparams.clr_has_dead_heads = true;
                 break;
+            }
+        }
+    }
+
+    // CLR PLM-cluster head IDs (paradigm-derived per-(layer, head) cluster IDs).
+    // Stored as a flat uint8 array length n_layer * MAX_HEADS, with 0xff for
+    // unassigned entries beyond the actual head count for a layer. The
+    // compression pipeline writes these via plm_analysis.cluster_heads_per_layer.
+    {
+        for (auto & layer_arr : hparams.clr_head_cluster) {
+            std::fill(layer_arr.begin(), layer_arr.end(), uint8_t(0xff));
+        }
+        hparams.clr_has_head_clusters = false;
+
+        // Try to load as a flat array. Stored as uint32 (one cluster ID per
+        // entry) to match the existing get_arr<std::vector<uint32_t>>
+        // template instantiation. Cluster IDs fit in u8 (max 128 clusters per
+        // layer); we pack to u8 in our local table to save memory.
+        std::vector<uint32_t> flat;
+        std::string key = llm_arch_name(arch) + std::string(".clr.head_cluster");
+        if (ml.get_arr(key, flat, false)) {
+            const uint32_t stride = llama_hparams::CLR_HEAD_CLUSTER_MAX_HEADS;
+            const uint32_t n_layer = hparams.n_layer;
+            if (flat.size() >= n_layer * stride) {
+                for (uint32_t il = 0; il < n_layer; il++) {
+                    for (uint32_t h = 0; h < stride; h++) {
+                        const uint32_t cid = flat[il * stride + h];
+                        hparams.clr_head_cluster[il][h] =
+                            (cid > 0xff) ? uint8_t(0xff) : uint8_t(cid);
+                    }
+                }
+                hparams.clr_has_head_clusters = true;
+                // Count non-trivial layers (k > 1) for log
+                uint32_t n_layers_clustered = 0;
+                for (uint32_t il = 0; il < n_layer; il++) {
+                    uint32_t k_observed = 0;
+                    for (uint32_t h = 0; h < stride; h++) {
+                        const uint8_t cid = hparams.clr_head_cluster[il][h];
+                        if (cid != 0xff && cid + 1u > k_observed) {
+                            k_observed = cid + 1u;
+                        }
+                    }
+                    if (k_observed > 1) {
+                        n_layers_clustered++;
+                    }
+                }
+                LLAMA_LOG_INFO("%s: CLR: PLM head clusters loaded for %u/%u layers\n",
+                               __func__, n_layers_clustered, n_layer);
+            } else {
+                LLAMA_LOG_WARN("%s: CLR: head_cluster array length %zu < n_layer*stride %u; ignoring\n",
+                               __func__, flat.size(), n_layer * stride);
             }
         }
     }
@@ -9491,6 +9549,20 @@ const char * llama_model_chat_template(const llama_model * model, const char * n
 
 uint64_t llama_model_n_params(const llama_model * model) {
     return model->n_elements();
+}
+
+void llama_model_set_clr_draft_mode(llama_model * model, bool draft) {
+    if (model == nullptr) {
+        return;
+    }
+    model->clr_draft_mode = draft;
+}
+
+bool llama_model_get_clr_draft_mode(const llama_model * model) {
+    if (model == nullptr) {
+        return false;
+    }
+    return model->clr_draft_mode;
 }
 
 bool llama_model_has_encoder(const llama_model * model) {

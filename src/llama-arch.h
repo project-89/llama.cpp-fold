@@ -351,6 +351,13 @@ enum llm_kv {
     LLM_KV_CLR_RR_SEED,
     LLM_KV_CLR_RR_SPECTRAL,
     LLM_KV_CLR_RR_SPECTRAL_MATRIX,
+
+    // CLR head clustering (PLM-cluster-derived per-(layer, head) cluster IDs).
+    // Heads in same cluster compute correlated K/V/attn under the trained PLM
+    // structure (see plm_analysis.cluster_heads_per_layer). Storage is a flat
+    // u8 array of length n_layer × n_head_max; cluster IDs in [0, k_per_layer).
+    // Enables runtime cluster-batched attention and KV-share-within-cluster.
+    LLM_KV_CLR_HEAD_CLUSTER,
 };
 
 enum llm_tensor {

@@ -40,6 +40,14 @@ struct llama_cparams {
     bool kv_unified;
     bool pipeline_parallel;
 
+    // CLR: Layer-skip early-exit self-speculative decoding.
+    // 0 = use full hparams.n_layer (normal verifier).
+    // >0 = stop the per-layer build loop after this many layers and apply
+    // final norm + lm_head early. Used to construct a "draft" context that
+    // shares model weights with the verifier but iterates fewer layers.
+    // Frozen at context-init (graph reservation pins the loop bound).
+    uint32_t clr_n_layer_draft;
+
     enum llama_pooling_type pooling_type;
 
     ggml_backend_sched_eval_callback cb_eval;

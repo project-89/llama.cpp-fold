@@ -401,6 +401,11 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_arr<int32_t,  LLAMA_MAX_LAYERS>(const std::string & key, std::array<int32_t,  LLAMA_MAX_LAYERS> & result, bool required);
     template bool llama_model_loader::get_arr<float,    LLAMA_MAX_LAYERS>(const std::string & key, std::array<float,    LLAMA_MAX_LAYERS> & result, bool required);
 
+    // CLR: std::vector<uint32_t> for variable-length arrays whose size depends
+    // on the loaded model (n_layer × MAX_HEADS_PER_LAYER, not LLAMA_MAX_LAYERS).
+    // Used for PLM head-cluster sidecar.
+    template bool llama_model_loader::get_arr<uint32_t>(const std::string & key, std::vector<uint32_t> & result, bool required);
+
     template<typename T>
     bool llama_model_loader::get_key(const std::string & key, T & result, bool required) {
         auto it = kv_overrides.find(key);

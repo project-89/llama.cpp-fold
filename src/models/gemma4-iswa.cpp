@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include <algorithm>  // for std::max in CLR draft-mode expert reduction
+
 llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const llm_graph_params & params) :
         llm_graph_context(params),
         model(model),
@@ -27,7 +29,15 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    // CLR: layer-skip early-exit self-speculative drafter.
+    // When cparams.clr_n_layer_draft > 0, iterate only that many layers and
+    // apply the final norm + lm_head early. The graph is reserved for this
+    // layer count at context init, so it stays consistent across decode().
+    const int64_t n_layer_eff = cparams.clr_n_layer_draft > 0
+        ? (int64_t) cparams.clr_n_layer_draft
+        : n_layer;
+
+    for (int il = 0; il < n_layer_eff; ++il) {
         const int64_t n_embd_head = hparams.n_embd_head_k(il);
         GGML_ASSERT(n_embd_head == hparams.n_embd_head_v(il));
 
@@ -106,7 +116,7 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
         }
 
         // TODO @ngxson : strip unused token right after the last KV layer to speed up prompt processing
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == n_layer_eff - 1 && inp_out_ids) {
             cur  = ggml_get_rows(ctx0,  cur, inp_out_ids);
             inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
         }
@@ -152,12 +162,17 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
             cb(logits, "ffn_moe_logits", il);
 
             // CLR: Expert reduction for self-speculative draft mode.
-            // In draft mode, use fewer experts (e.g., top-4 instead of top-8)
-            // to reduce MoE compute cost. The router still scores all experts
-            // but only the top n_expert_used_eff are dispatched.
-            // CLR: Expert reduction uses hparams.n_expert_used which can be overridden
-            // via --override-kv for draft model in speculative decoding.
-            const int64_t n_expert_used_eff = n_expert_used;
+            // When model.clr_draft_mode is true (toggled via
+            // llama_model_set_clr_draft_mode), MoE layers dispatch only
+            // the top n_expert_used_draft = max(2, n_expert_used / 2)
+            // experts. The router still scores all n_expert experts but
+            // only the top-n_expert_used_draft are computed. The verifier
+            // pass (draft mode off) uses full n_expert_used routing.
+            const int64_t n_expert_used_draft =
+                std::max<int64_t>(2, n_expert_used / 2);
+            const int64_t n_expert_used_eff = model.clr_draft_mode
+                ? n_expert_used_draft
+                : n_expert_used;
 
             cur_moe = build_moe_ffn(cur_moe,
                     nullptr, // gate_inp
@@ -213,7 +228,7 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
             ggml_tensor * inp_this_layer = view_2d_slice(inp_per_layer, il); // [n_embd_per_layer, n_tokens]
 
             // TODO @ngxson : improve this
-            if (il == n_layer - 1 && inp_out_ids) {
+            if (il == n_layer_eff - 1 && inp_out_ids) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_out_ids);
             }
 

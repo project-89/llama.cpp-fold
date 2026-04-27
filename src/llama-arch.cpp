@@ -340,6 +340,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_CLR_RR_SEED,           "%s.clr.rr_seed"       },
     { LLM_KV_CLR_RR_SPECTRAL,       "%s.clr.rr_spectral"   },
     { LLM_KV_CLR_RR_SPECTRAL_MATRIX,"%s.clr.rr_spectral_matrix" },
+    { LLM_KV_CLR_HEAD_CLUSTER,      "%s.clr.head_cluster"  },
 
     // deprecated
     { LLM_KV_TOKENIZER_PREFIX_ID, "tokenizer.ggml.prefix_token_id" },

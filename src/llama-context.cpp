@@ -163,6 +163,23 @@ llama_context::llama_context(
     cparams.op_offload = params.op_offload;
     cparams.kv_unified = params.kv_unified;
 
+    // CLR: layer-skip early-exit self-speculative drafter.
+    // Cap at hparams.n_layer; 0 means full verifier pass.
+    {
+        uint32_t draft_layers = params.clr_n_layer_draft;
+        // Env var override for testing without API changes elsewhere
+        const char * env_draft = getenv("CLR_N_LAYER_DRAFT");
+        if (env_draft) {
+            int parsed = atoi(env_draft);
+            if (parsed > 0) draft_layers = (uint32_t) parsed;
+        }
+        cparams.clr_n_layer_draft = draft_layers > hparams.n_layer ? hparams.n_layer : draft_layers;
+        if (cparams.clr_n_layer_draft > 0) {
+            LLAMA_LOG_INFO("%s: CLR draft mode = layer-skip early-exit at layer %u of %u\n",
+                __func__, cparams.clr_n_layer_draft, hparams.n_layer);
+        }
+    }
+
     // initialized later
     cparams.pipeline_parallel = false;
 
@@ -2906,6 +2923,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
+        /*.clr_n_layer_draft           =*/ 0,
         /*.embeddings                  =*/ false,
         /*.offload_kqv                 =*/ true,
         /*.no_perf                     =*/ true,

@@ -213,6 +213,17 @@ struct llama_hparams {
     // CLR Trigonometric Self-Speculative Decoding (TriAttention)
     bool     clr_trig_enabled = false;  // true if trig centers sidecar was loaded
 
+    // CLR PLM-cluster head IDs.
+    // 2D layout [layer][head]; entry (l, h) is the cluster ID of head h in
+    // layer l (in [0, k_per_layer)). Provided by the compression pipeline via
+    // plm_analysis.cluster_heads_per_layer. When present, runtime can group
+    // head matmuls by cluster for SIMD-friendly batched compute, share KV
+    // within cluster, or compute one representative head per cluster and
+    // broadcast. 0xff = unassigned (no cluster info for that head).
+    static constexpr uint32_t CLR_HEAD_CLUSTER_MAX_HEADS = 128;
+    std::array<std::array<uint8_t, CLR_HEAD_CLUSTER_MAX_HEADS>, LLAMA_MAX_LAYERS> clr_head_cluster;
+    bool     clr_has_head_clusters = false;
+
     // xIELU
     std::array<float, LLAMA_MAX_LAYERS> xielu_alpha_n;
     std::array<float, LLAMA_MAX_LAYERS> xielu_alpha_p;
