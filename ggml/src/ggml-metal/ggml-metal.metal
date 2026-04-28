@@ -7673,6 +7673,116 @@ kernel void kernel_mul_mv_q3_K_f32_sparse(
         args, src0, src1, src2, dst, nullptr, tgpig, tiisg, sgitg);
 }
 
+// CLR Phase 1D — fused sparse mat-vec for MoE Q3_K experts.
+// Combines the per-token expert selection of kernel_mul_mv_id with the
+// per-row column lookup of kernel_mul_mv_q3_K_f32_sparse_impl. For each
+// (token, expert_slot) pair, selects the expert weight matrix via
+// `expert_ids`, computes the smaller matmul on the top-k columns from
+// `top_k_idx`, and writes to the output at the appropriate per-token /
+// per-expert position.
+//
+// Buffer slots:
+//   0 : args  (ggml_metal_kargs_mul_mv_id)
+//   1 : src0s — concatenated expert weights, [d_model, d_ff, n_experts] Q3_K
+//   2 : src1  — x, [d_model, n_tokens] f32
+//   3 : ids   — expert_ids, [n_expert_used, n_tokens] i32
+//   4 : src3  — top_k_idx, [K, n_expert_used, n_tokens] i32 (per-expert sparse idx)
+//   5 : dst   — y, [K, n_expert_used, n_tokens] f32
+//
+// Layout of args (mirrors kernel_mul_mv_id's wrapper):
+//   args.nei0 = n_expert_used  (mul_mv_id's "ne_ids[0]" — use slots per token)
+//   args.nei1 = n_tokens (or related)
+//   args.nbi1 = byte stride between consecutive token rows in `ids`
+//   args.ne00 = d_model, args.ne01 = d_ff, args.ne02 = n_experts
+//   args.ne0  = K (sparse output dim)
+[[host_name("kernel_mul_mv_id_q3_K_f32_sparse")]]
+kernel void kernel_mul_mv_id_q3_K_f32_sparse(
+        constant ggml_metal_kargs_mul_mv_id & args,
+        device const char * src0s,    // [d_model, d_ff, n_experts] Q3_K
+        device const char * src1,     // [d_model, n_tokens] f32
+        device const char * ids,      // [n_expert_used, n_tokens] i32
+        device const char * src3,     // [K, n_expert_used, n_tokens] i32 (top-k)
+        device       char * dst,      // [K, n_expert_used, n_tokens] f32
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    // Mirrors kernel_mul_mv_id's tgpig.z encoding: pack (token, expert_slot)
+    // into the z dim. iid1 is the token (n_tokens dim), idx is the expert
+    // slot in [0, n_expert_used).
+    const int iid1 = tgpig.z/args.nei0;
+    const int idx  = tgpig.z%args.nei0;
+
+    tgpig.z = 0;
+
+    // Look up the actual expert id via the ids tensor. ids has shape
+    // [n_expert_used, n_tokens]; the (idx, iid1) entry is the expert id
+    // in [0, n_experts). Same indexing as kernel_mul_mv_id.
+    const int32_t i02 = ((device const int32_t *) (ids + iid1*args.nbi1))[idx];
+
+    const int64_t i11 = idx % args.ne11;
+    const int64_t i12 = iid1;
+
+    const int64_t i1 = idx;
+    const int64_t i2 = i12;
+
+    // Select the expert's weight matrix: src0s[i02] is at byte offset
+    // i02 * args.nb02 (one expert's worth of bytes).
+    device const char * src0_cur = src0s + i02*args.nb02;
+    device const char * src1_cur = src1  + i11*args.nb11 + i12*args.nb12;
+
+    // top_k idx subset for THIS (token, expert_slot) pair. The idx tensor
+    // is contiguous f32-equivalent stride: each "row" (in the [K,
+    // n_expert_used, n_tokens] layout) is K * sizeof(int32) = K * 4 bytes;
+    // each (expert_slot, token) pair is one such row.
+    const uint64_t idx_row_bytes = (uint64_t) args.ne0 * sizeof(int32_t);
+    device const char * src3_cur = src3
+        + (uint64_t) i12 * args.nei0 * idx_row_bytes
+        + (uint64_t) idx        *      idx_row_bytes;
+
+    // Output position: dst is [K, n_expert_used, n_tokens] f32.
+    device char * dst_cur = dst
+        + ((uint64_t) i1 * args.ne0 + (uint64_t) i2 * args.ne1 * args.ne0)
+            * sizeof(float);
+
+    // Build the kargs_mul_mv struct that the underlying impl expects.
+    // Fix ne11/ne12=1 since we're reducing to a per-(token, expert) call.
+    ggml_metal_kargs_mul_mv args0 = {
+        /*.ne00 =*/ args.ne00,
+        /*.ne01 =*/ args.ne01,
+        /*.ne02 =*/ 1,
+        /*.nb00 =*/ args.nb00,
+        /*.nb01 =*/ args.nb01,
+        /*.nb02 =*/ args.nb02,
+        /*.nb03 =*/ args.nb02,
+        /*.ne10 =*/ args.ne10,
+        /*.ne11 =*/ 1,
+        /*.ne12 =*/ 1,
+        /*.nb10 =*/ args.nb10,
+        /*.nb11 =*/ args.nb11,
+        /*.nb12 =*/ args.nb12,
+        /*.nb13 =*/ args.nb12,
+        /*.ne0  =*/ args.ne0,
+        /*.ne1  =*/ 1,
+        /*.nr0  =*/ args.nr0,
+        /*.r2   =*/ 1,
+        /*.r3   =*/ 1,
+    };
+
+    // Defer to the Phase 1C sparse impl, but on the per-expert subset.
+    kernel_mul_mv_q3_K_f32_sparse_impl<N_R0_Q3_K, constant ggml_metal_kargs_mul_mv &>(
+        args0,
+        /* src0 */ src0_cur,
+        /* src1 */ src1_cur,
+        /* src2 */ src3_cur,
+        /* dst  */ dst_cur,
+        shmem,
+        tgpig,
+        tiisg,
+        sgitg);
+}
+
 template<int nr0, typename args_t>
 void kernel_mul_mv_q4_K_f32_impl(
         args_t args,

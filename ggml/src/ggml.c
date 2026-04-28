@@ -1057,9 +1057,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 
     "CLR_MUL_MAT_SPARSE",
+    "CLR_MUL_MAT_ID_SPARSE",
 };
 
-static_assert(GGML_OP_COUNT == 97, "GGML_OP_COUNT != 97");
+static_assert(GGML_OP_COUNT == 98, "GGML_OP_COUNT != 98");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1169,9 +1170,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 
     "X[:,idx[i]]*x",
+    "X[:,d[i,e,t],c[e,t]]*x[t]",
 };
 
-static_assert(GGML_OP_COUNT == 97, "GGML_OP_COUNT != 97");
+static_assert(GGML_OP_COUNT == 98, "GGML_OP_COUNT != 98");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3317,6 +3319,46 @@ struct ggml_tensor * ggml_clr_mul_mat_sparse(
     result->src[0] = a;
     result->src[1] = b;
     result->src[2] = c;
+
+    return result;
+}
+
+// ggml_clr_mul_mat_id_sparse — Phase 1D, fused MoE-experts sparse mat-vec.
+//
+// y[i, e, t] = sum_m W[m, d[i,e,t], c[e,t]] * x[m, t]
+// for i in [0, K), e in [0, n_expert_used), t in [0, n_tokens).
+//
+//   a (W_experts)   : [d_model, d_ff, n_experts] quantized (Q3_K supported on Metal)
+//   b (x)           : [d_model, n_tokens] f32
+//   c (expert_ids)  : [n_expert_used, n_tokens] i32
+//   d (top_k_idx)   : [K, n_expert_used, n_tokens] i32
+//   result          : [K, n_expert_used, n_tokens] f32
+
+struct ggml_tensor * ggml_clr_mul_mat_id_sparse(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * d) {
+    GGML_ASSERT(!ggml_is_transposed(a));
+    GGML_ASSERT(c->type == GGML_TYPE_I32);
+    GGML_ASSERT(d->type == GGML_TYPE_I32);
+    GGML_ASSERT(a->ne[3] == 1);                          // a is 3d (one matrix per expert)
+    GGML_ASSERT(b->ne[3] == 1);                          // b is up to 3d
+    GGML_ASSERT(c->ne[2] == 1 && c->ne[3] == 1);         // c is 2d
+    GGML_ASSERT(a->ne[0] == b->ne[0]);                   // shared input dim (d_model)
+    GGML_ASSERT(d->ne[1] == c->ne[0]);                   // n_expert_used matches
+    GGML_ASSERT(d->ne[2] == b->ne[1] || b->ne[1] == 1);  // n_tokens matches
+
+    // Output: [K, n_expert_used, n_tokens, 1]; K is d->ne[0]
+    const int64_t ne[4] = { d->ne[0], d->ne[1], d->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    result->op     = GGML_OP_CLR_MUL_MAT_ID_SPARSE;
+    result->src[0] = a;
+    result->src[1] = b;
+    result->src[2] = c;
+    result->src[3] = d;
 
     return result;
 }

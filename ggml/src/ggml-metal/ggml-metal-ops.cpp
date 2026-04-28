@@ -353,6 +353,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_clr_mul_mat_sparse(ctx, idx);
             } break;
+        case GGML_OP_CLR_MUL_MAT_ID_SPARSE:
+            {
+                n_fuse = ggml_metal_op_clr_mul_mat_id_sparse(ctx, idx);
+            } break;
         case GGML_OP_GET_ROWS:
             {
                 n_fuse = ggml_metal_op_get_rows(ctx, idx);
@@ -2324,6 +2328,101 @@ int ggml_metal_op_clr_mul_mat_sparse(ggml_metal_op_t ctx, int idx) {
         ((ne0 + nr0*nsg - 1)/(nr0*nsg)),
         ((ne11 + nr1 - 1)/nr1),
         ne12*ne13,
+        32, nsg, 1);
+
+    return 1;
+}
+
+// CLR Phase 1D — fused MoE-experts sparse mat-vec dispatcher.
+// op->src[0] = W_experts [d_model, d_ff, n_experts] quantized (Q3_K)
+// op->src[1] = x [d_model, n_tokens] f32
+// op->src[2] = expert_ids [n_expert_used, n_tokens] i32
+// op->src[3] = top_k_idx  [K, n_expert_used, n_tokens] i32
+// op (output) = y [K, n_expert_used, n_tokens] f32
+//
+// Mirrors the Q3_K branch of mul_mat_id-style dispatch but adds the
+// fourth source (top_k_idx). Threadgroup grid encodes (token, expert_slot)
+// in the z dim, identical to the existing kernel_mul_mv_id pattern.
+int ggml_metal_op_clr_mul_mat_id_sparse(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);  // expert_ids
+    GGML_TENSOR_LOCALS(uint64_t, nb2, op->src[2], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
+
+    GGML_ASSERT(!ggml_is_transposed(op->src[0]));
+    GGML_ASSERT(!ggml_is_transposed(op->src[1]));
+    GGML_ASSERT(op->src[2]->type == GGML_TYPE_I32);
+    GGML_ASSERT(op->src[3]->type == GGML_TYPE_I32);
+    GGML_ASSERT(ne00 == ne10);   // shared input dim (d_model)
+
+    // Pipeline (only Q3_K supported initially).
+    auto pipeline = ggml_metal_library_get_pipeline_clr_mul_mv_id_sparse(lib, op);
+
+    const int    nr0  = pipeline.nr0;
+    const int    nr1  = pipeline.nr1;
+    const int    nsg  = pipeline.nsg;
+    const size_t smem = pipeline.smem;
+
+    // Args mirror ggml_metal_kargs_mul_mv_id (existing struct used by
+    // kernel_mul_mv_id). nei0 = n_expert_used, nei1 = n_tokens (or
+    // similar — same naming as the dense mul_mat_id path).
+    const int32_t  nei0_ = ne20;          // n_expert_used (= expert_ids->ne[0])
+    const int32_t  nei1_ = ne21;          // n_tokens (= expert_ids->ne[1])
+    const uint64_t nbi1_ = nb21;          // bytes per token row of expert_ids
+
+    ggml_metal_kargs_mul_mv_id args = {
+        /*.nei0 =*/ nei0_,
+        /*.nei1 =*/ nei1_,
+        /*.nbi1 =*/ nbi1_,
+        /*.ne00 =*/ ne00,
+        /*.ne01 =*/ ne01,
+        /*.ne02 =*/ ne02,
+        /*.nb00 =*/ nb00,
+        /*.nb01 =*/ nb01,
+        /*.nb02 =*/ nb02,
+        /*.ne10 =*/ ne10,
+        /*.ne11 =*/ 1,
+        /*.ne12 =*/ ne12,
+        /*.ne13 =*/ 1,
+        /*.nb10 =*/ nb10,
+        /*.nb11 =*/ nb11,
+        /*.nb12 =*/ nb12,
+        /*.ne0  =*/ ne0,                  // K (sparse output dim)
+        /*.ne1  =*/ ne1,                  // n_expert_used (output ne[1])
+        /*.nb1  =*/ (uint64_t) ne0 * sizeof(float),
+        /*.nr0  =*/ nr0,
+    };
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         5);
+
+    if (smem > 0) {
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+    }
+
+    // Threadgroup grid:
+    //   x = ceil(K / (nr0*nsg))   — covers all K outputs per (token, expert)
+    //   y = 1                      — single token×expert pair handled per dispatch
+    //   z = n_expert_used * n_tokens
+    // Same pattern as kernel_mul_mv_id which packs (token, expert) into z.
+    ggml_metal_encoder_dispatch_threadgroups(
+        enc,
+        ((ne0 + nr0*nsg - 1)/(nr0*nsg)),
+        ((1   + nr1     - 1)/nr1),
+        nei0_ * nei1_,
         32, nsg, 1);
 
     return 1;

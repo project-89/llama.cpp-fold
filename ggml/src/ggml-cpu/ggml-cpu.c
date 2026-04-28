@@ -2010,6 +2010,11 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 // graph is being scheduled on a Metal-capable backend.
                 GGML_ABORT("GGML_OP_CLR_MUL_MAT_SPARSE: CPU compute not implemented (Metal-only op).");
             } break;
+        case GGML_OP_CLR_MUL_MAT_ID_SPARSE:
+            {
+                // CLR Phase 1D op (MoE-experts variant) is also Metal-only.
+                GGML_ABORT("GGML_OP_CLR_MUL_MAT_ID_SPARSE: CPU compute not implemented (Metal-only op).");
+            } break;
         case GGML_OP_GET_REL_POS:
             {
                 ggml_compute_forward_get_rel_pos(params, tensor);
@@ -2289,6 +2294,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_CLR_MUL_MAT_SPARSE:
+        case GGML_OP_CLR_MUL_MAT_ID_SPARSE:
         case GGML_OP_OUT_PROD:
             {
                 n_tasks = n_threads;

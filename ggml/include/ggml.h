@@ -585,6 +585,18 @@ extern "C" {
         // would impose between gather and matmul.
         GGML_OP_CLR_MUL_MAT_SPARSE,
 
+        // CLR Phase 1D: fused sparse mat-vec for MoE Q3_K experts.
+        // Combines per-token expert selection (mul_mat_id pattern) with
+        // per-(token, expert) top-k column selection (Phase 1C pattern).
+        //   y[i, e, t] = sum_m W[m, top_k[i,e,t], expert_ids[e,t]] * x[m, t]
+        // for i in [0, K), e in [0, n_expert_used), t in [0, n_tokens).
+        // src0 = W_experts [d_model, d_ff, n_experts] quantized (Q3_K);
+        // src1 = x [d_model, n_tokens] f32;
+        // src2 = expert_ids [n_expert_used, n_tokens] i32;
+        // src3 = top_k_idx  [K, n_expert_used, n_tokens] i32;
+        // dst  = y [K, n_expert_used, n_tokens] f32.
+        GGML_OP_CLR_MUL_MAT_ID_SPARSE,
+
         GGML_OP_COUNT,
     };
 
@@ -1435,6 +1447,25 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b,
             struct ggml_tensor  * c);
+
+    // CLR Phase 1D: fused sparse mat-vec for MoE Q3_K experts.
+    //
+    //   y[i, e, t] = sum_m W[m, d[i,e,t], c[e,t]] * x[m, t]
+    //
+    // a (W_experts)   : [d_model, d_ff, n_experts] quantized (Q3_K initially)
+    // b (x)           : [d_model, n_tokens] f32
+    // c (expert_ids)  : [n_expert_used, n_tokens] i32
+    // d (top_k_idx)   : [K, n_expert_used, n_tokens] i32
+    // returns         : [K, n_expert_used, n_tokens] f32
+    //
+    // Initial Metal backend supports Q3_K weights only. CPU backend not
+    // implemented (asserts at compute time). Use only on Metal-backed graphs.
+    GGML_API struct ggml_tensor * ggml_clr_mul_mat_id_sparse(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * d);
 
     // change the precision of a matrix multiplication
     // set to GGML_PREC_F32 for higher precision (useful for phi-2)
