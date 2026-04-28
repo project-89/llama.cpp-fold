@@ -575,6 +575,16 @@ extern "C" {
 
         GGML_OP_GLU,
 
+        // CLR Phase 1C: fused sparse mat-vec on quantized weights.
+        // Computes y[i] = sum_m W[m, idx[i]] * x[m] for i in [0, K).
+        // src0 = W [d_model, d_ff] quantized (Q3_K initially);
+        // src1 = x [d_model, n_tokens] f32;
+        // src2 = idx [K] i32 column-selection per output row;
+        // dst  = y [K, n_tokens] f32. K is encoded as result->ne[0].
+        // Avoids the f32 materialization that ggml_get_rows on quantized
+        // would impose between gather and matmul.
+        GGML_OP_CLR_MUL_MAT_SPARSE,
+
         GGML_OP_COUNT,
     };
 
@@ -1408,6 +1418,23 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
+
+    // CLR Phase 1C: fused sparse mat-vec for quantized weights.
+    //
+    //   y[i, t] = sum_m  W[m, idx[i]] * x[m, t]   for i in [0, K), t in [0, n_tokens)
+    //
+    // a = W [d_model, d_ff] quantized
+    // b = x [d_model, n_tokens] f32
+    // c = idx [K] i32 — per-output-row column index into W's d_ff axis
+    // returns y [K, n_tokens] f32.
+    //
+    // Initial Metal backend supports Q3_K weights only. CPU backend is not
+    // implemented (asserts at compute time). Use only on Metal-backed graphs.
+    GGML_API struct ggml_tensor * ggml_clr_mul_mat_sparse(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * c);
 
     // change the precision of a matrix multiplication
     // set to GGML_PREC_F32 for higher precision (useful for phi-2)

@@ -349,6 +349,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_mul_mat_id(ctx, idx);
             } break;
+        case GGML_OP_CLR_MUL_MAT_SPARSE:
+            {
+                n_fuse = ggml_metal_op_clr_mul_mat_sparse(ctx, idx);
+            } break;
         case GGML_OP_GET_ROWS:
             {
                 n_fuse = ggml_metal_op_get_rows(ctx, idx);
@@ -2232,6 +2236,95 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0*nsg - 1)/(nr0*nsg)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, 32, nsg, 1);
         }
     }
+
+    return 1;
+}
+
+// CLR Phase 1C — fused sparse mat-vec dispatcher.
+// op->src[0] = W [d_model, d_ff] quantized (Q3_K supported initially)
+// op->src[1] = x [d_model, n_tokens] f32
+// op->src[2] = idx [K] i32
+// op (output) = y [K, n_tokens] f32 (op->ne[0] == K)
+//
+// Mirrors the Q3_K branch of the dense mul_mv dispatcher: same kargs, same
+// threadgroup geometry. The only differences are pipeline name (sparse
+// variant) and an extra src2 (idx) buffer at slot 3.
+int ggml_metal_op_clr_mul_mat_sparse(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
+
+    GGML_ASSERT(!ggml_is_transposed(op->src[0]));
+    GGML_ASSERT(!ggml_is_transposed(op->src[1]));
+    GGML_ASSERT(op->src[2]->type == GGML_TYPE_I32);
+    GGML_ASSERT(ne00 == ne10);   // shared input dim (d_model)
+
+    GGML_ASSERT(ne12 % ne02 == 0);
+    GGML_ASSERT(ne13 % ne03 == 0);
+
+    const int16_t r2 = ne12/ne02;
+    const int16_t r3 = ne13/ne03;
+
+    auto pipeline = ggml_metal_library_get_pipeline_clr_mul_mv_sparse(lib, op);
+
+    const int nr0 = pipeline.nr0;
+    const int nr1 = pipeline.nr1;
+    const int nsg = pipeline.nsg;
+
+    const size_t smem = pipeline.smem;
+
+    // ne0 here is the matmul output dim = K (set by ggml_clr_mul_mat_sparse).
+    // ne01 is the source weight's d_ff (unused inside the kernel for the
+    // sparse path, but pass through for the args struct).
+    ggml_metal_kargs_mul_mv args = {
+        /*.ne00 =*/ ne00,
+        /*.ne01 =*/ ne01,
+        /*.ne02 =*/ ne02,
+        /*.nb00 =*/ nb00,
+        /*.nb01 =*/ nb01,
+        /*.nb02 =*/ nb02,
+        /*.nb03 =*/ nb03,
+        /*.ne10 =*/ ne10,
+        /*.ne11 =*/ ne11,
+        /*.ne12 =*/ ne12,
+        /*.nb10 =*/ nb10,
+        /*.nb11 =*/ nb11,
+        /*.nb12 =*/ nb12,
+        /*.nb13 =*/ nb13,
+        /*.ne0  =*/ ne0,
+        /*.ne1  =*/ ne1,
+        /*.nr0  =*/ nr0,
+        /*.r2   =*/ r2,
+        /*.r3   =*/ r3,
+    };
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         4);
+
+    if (smem > 0) {
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+    }
+
+    // Threadgroup grid: cover ne0=K rows. Use the Q3_K-class formula
+    // (same as the else branch of the dense Q3_K dispatch).
+    ggml_metal_encoder_dispatch_threadgroups(
+        enc,
+        ((ne0 + nr0*nsg - 1)/(nr0*nsg)),
+        ((ne11 + nr1 - 1)/nr1),
+        ne12*ne13,
+        32, nsg, 1);
 
     return 1;
 }

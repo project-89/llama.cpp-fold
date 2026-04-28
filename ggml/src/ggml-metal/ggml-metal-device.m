@@ -1172,6 +1172,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             return has_simdgroup_reduction && op->src[0]->type != GGML_TYPE_NVFP4;
+        case GGML_OP_CLR_MUL_MAT_SPARSE:
+            // CLR Phase 1C sparse mat-vec: Q3_K weights only initially.
+            return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_Q3_K;
         case GGML_OP_SET:
         case GGML_OP_CPY:
         case GGML_OP_DUP:

@@ -558,8 +558,10 @@ class ModelBase:
         dead_heads = coherence.get("dead_heads", {})
         head_clusters = coherence.get("head_clusters", {})
         activation_tau = coherence.get("activation_tau", {})
+        activation_k = coherence.get("activation_k", {})
         # Any signal triggers metadata processing.
-        if not dead_heads and not head_clusters and not activation_tau:
+        if (not dead_heads and not head_clusters
+                and not activation_tau and not activation_k):
             return
 
         # Store dead head map for _clr_compact_attention
@@ -671,6 +673,33 @@ class ModelBase:
                 logger.info(f"CLR: activation-aware MLP tau written "
                            f"({n_active}/{n_layer} layers active, "
                            f"mean={mean_tau:.4f}, max={max_tau:.4f})")
+
+        # ---- CLR activation-aware MLP per-layer top-k count ----
+        # Companion to activation_tau. While tau is the threshold, k is the
+        # expected count of active channels per token = round((1 - target_
+        # sparsity) * d_ff). The Phase 1B sparse decode kernel uses
+        # ggml_top_k(silu_gate, k) to select active channels deterministically
+        # per token, then gathers the corresponding rows of up_proj and cols
+        # of down_proj for smaller matmuls. 0 = sparse path disabled.
+        if activation_k:
+            k_arr = [0] * n_layer
+            n_active_k = 0
+            for il_str, k in activation_k.items():
+                il = int(il_str)
+                if 0 <= il < n_layer and int(k) > 0:
+                    k_arr[il] = int(k)
+                    n_active_k += 1
+            if n_active_k > 0:
+                self.gguf_writer.add_array(
+                    f"{self.gguf_writer.arch}.clr.activation_k",
+                    k_arr,
+                )
+                active_ks = [k for k in k_arr if k > 0]
+                mean_k = sum(active_ks) / n_active_k
+                logger.info(f"CLR: activation-aware MLP k written "
+                           f"({n_active_k}/{n_layer} layers active, "
+                           f"mean={mean_k:.1f}, "
+                           f"min={min(active_ks)}, max={max(active_ks)})")
 
     def _clr_compact_attention(self, data_torch: Tensor, name: str, bid: int | None) -> Tensor | None:
         """CLR dead head compute skip: compact Q/O projections to exclude dead heads.

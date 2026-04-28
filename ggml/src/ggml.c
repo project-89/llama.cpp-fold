@@ -1055,9 +1055,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "OPT_STEP_SGD",
 
     "GLU",
+
+    "CLR_MUL_MAT_SPARSE",
 };
 
-static_assert(GGML_OP_COUNT == 96, "GGML_OP_COUNT != 96");
+static_assert(GGML_OP_COUNT == 97, "GGML_OP_COUNT != 97");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1165,9 +1167,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
+
+    "X[:,idx[i]]*x",
 };
 
-static_assert(GGML_OP_COUNT == 96, "GGML_OP_COUNT != 96");
+static_assert(GGML_OP_COUNT == 97, "GGML_OP_COUNT != 97");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3276,6 +3280,43 @@ struct ggml_tensor * ggml_mul_mat_id(
     result->src[0] = as;
     result->src[1] = b;
     result->src[2] = ids;
+
+    return result;
+}
+
+// ggml_clr_mul_mat_sparse — fused sparse mat-vec for CLR Phase 1B/1C.
+//
+// Matrix-vector form: y[i, t] = sum_m W[m, idx[i]] * x[m, t]
+// for i in [0, K), m in [0, d_model), t in [0, n_tokens).
+//
+//   a (W)   : [d_model, d_ff]  quantized weight (Q3_K supported on Metal)
+//   b (x)   : [d_model, n_tokens]  f32 dense input
+//   c (idx) : [K]  i32  per-output-row column index into a's d_ff axis
+//   result  : [K, n_tokens]  f32  dense output
+//
+// Avoids the f32 materialization that ggml_get_rows on quantized would do
+// between gather and matmul — the kernel reads packed quantized blocks at
+// the looked-up columns and dequantizes inline as the dense mat-vec does.
+
+struct ggml_tensor * ggml_clr_mul_mat_sparse(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * c) {
+    GGML_ASSERT(!ggml_is_transposed(a));
+    GGML_ASSERT(c->type == GGML_TYPE_I32);
+    GGML_ASSERT(a->ne[0] == b->ne[0]); // shared input dim (d_model)
+    GGML_ASSERT(c->ne[1] == 1 && c->ne[2] == 1 && c->ne[3] == 1);
+    GGML_ASSERT(b->ne[3] == 1);
+
+    // Output: [K, n_tokens, b->ne[2], 1]; K is c->ne[0]
+    const int64_t ne[4] = { c->ne[0], b->ne[1], b->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    result->op     = GGML_OP_CLR_MUL_MAT_SPARSE;
+    result->src[0] = a;
+    result->src[1] = b;
+    result->src[2] = c;
 
     return result;
 }

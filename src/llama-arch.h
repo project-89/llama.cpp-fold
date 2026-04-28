@@ -366,6 +366,15 @@ enum llm_kv {
     // residual stream. Storage is a flat float array of length n_layer.
     // Enables runtime activation-aware sparse MLP kernels.
     LLM_KV_CLR_ACTIVATION_TAU,
+
+    // CLR activation-aware MLP k (per-layer top-k active channel counts).
+    // Companion to activation_tau: where tau is the threshold, k is the
+    // expected count of active channels per token (k = round((1 - target_
+    // sparsity) * d_ff)). Phase 1B sparse decode kernel uses ggml_top_k(k)
+    // to select active channels deterministically per token. Storage is a
+    // flat uint32 array of length n_layer; 0 = sparse path disabled for
+    // that layer (fall back to Phase 1A masked dense).
+    LLM_KV_CLR_ACTIVATION_K,
 };
 
 enum llm_tensor {

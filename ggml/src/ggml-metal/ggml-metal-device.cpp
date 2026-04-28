@@ -873,6 +873,56 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     return res;
 }
 
+// CLR Phase 1C: pipeline for the fused sparse mat-vec kernel.
+// Currently supports Q3_K weights only (kernel_mul_mv_q3_K_f32_sparse).
+// Mirrors the Q3_K branch of ggml_metal_library_get_pipeline_mul_mv but
+// names the sparse kernel and uses the same nsg / nr0 tuning constants.
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_clr_mul_mv_sparse(ggml_metal_library_t lib, const ggml_tensor * op) {
+    char base[256];
+    char name[256];
+
+    int    nsg  = 0;
+    int    nr0  = 0;
+    int    nr1  = 1;
+    size_t smem = 0;
+
+    const ggml_type tsrc0 = op->src[0]->type;
+    const ggml_type tsrc1 = op->src[1]->type;
+
+    GGML_ASSERT(tsrc1 == GGML_TYPE_F32);
+
+    switch (tsrc0) {
+        case GGML_TYPE_Q3_K:
+            {
+                nsg = N_SG_Q3_K;
+                nr0 = N_R0_Q3_K;
+            } break;
+        default:
+            {
+                GGML_LOG_ERROR("CLR sparse mat-vec: weight type %d not supported (only Q3_K initially)\n", (int) tsrc0);
+                GGML_ABORT("CLR sparse mat-vec unsupported weight type");
+            }
+    };
+
+    snprintf(base, 256, "kernel_mul_mv_%s_%s_sparse", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
+    snprintf(name, 256, "%s_nsg=%d", base, nsg);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_int16(cv, nsg, FC_MUL_MV + 0);
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = nr0;
+    res.nr1  = nr1;
+    res.nsg  = nsg;
+    res.smem = smem;
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(ggml_metal_library_t lib, int ne02, int ne20) {
     char base[256];
     char name[256];

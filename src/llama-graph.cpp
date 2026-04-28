@@ -1074,17 +1074,43 @@ ggml_tensor * llm_graph_context::build_ffn(
      llm_ffn_op_type   type_op,
    llm_ffn_gate_type   type_gate,
                  int   il) const {
-    ggml_tensor * tmp = up ? build_lora_mm(up, cur) : cur;
-    cb(tmp, "ffn_up", il);
+    // CLR Phase 1B sparse decode detection. When per-layer activation_k is
+    // set and we're on a single-token decode path with a SwiGLU/PAR FFN,
+    // we can replace dense up_proj + dense down_proj with gathered-weight
+    // smaller matmuls. Phase 1B-β.0 sparsifies up_proj only (and scatters
+    // back to dense for down_proj); β.1 will add down sparse via transpose
+    // + gather (deferred). Falls back transparently otherwise.
+    const bool clr_aamlp_decode = (
+        type_op   == LLM_FFN_SILU &&
+        type_gate == LLM_FFN_PAR  &&
+        gate != nullptr && up != nullptr && down != nullptr &&
+        hparams.clr_has_activation_k && il >= 0 &&
+        il < (int) hparams.clr_activation_k.size() &&
+        hparams.clr_activation_k[il] > 0 &&
+        cur->ne[1] == 1
+    );
+    ggml_tensor * ffn_input = cur;
 
-    if (up_b) {
-        tmp = ggml_add(ctx0, tmp, up_b);
-        cb(tmp, "ffn_up_b", il);
-    }
+    ggml_tensor * tmp;
+    if (clr_aamlp_decode) {
+        // Defer up_proj — the sparse path below uses ggml_get_rows(up, idx)
+        // followed by a smaller matmul against ffn_input. tmp stays unused
+        // because the sparse path scatters its hidden state back to a
+        // dense [d_ff, 1] vector before down_proj.
+        tmp = nullptr;
+    } else {
+        tmp = up ? build_lora_mm(up, cur) : cur;
+        cb(tmp, "ffn_up", il);
 
-    if (up_s) {
-        tmp = ggml_mul(ctx0, tmp, up_s);
-        cb(tmp, "ffn_up_s", il);
+        if (up_b) {
+            tmp = ggml_add(ctx0, tmp, up_b);
+            cb(tmp, "ffn_up_b", il);
+        }
+
+        if (up_s) {
+            tmp = ggml_mul(ctx0, tmp, up_s);
+            cb(tmp, "ffn_up_s", il);
+        }
     }
 
     if (gate) {
@@ -1136,6 +1162,99 @@ ggml_tensor * llm_graph_context::build_ffn(
                         type_gate = LLM_FFN_SEQ;
                         break;
                     }
+                }
+
+                // CLR Phase 1B sparse decode kernel: gather-weight + smaller matmul.
+                // Replaces dense up_proj with ggml_get_rows on the up weight rows
+                // selected by ggml_top_k(SiLU(gate)). Layout note: ggml's get_rows
+                // and set_rows operate on ne[1] (the "row" dim); our d_ff lives on
+                // ne[0]. We reshape silu and the scatter destination to put d_ff
+                // on ne[1] so the gather/scatter ops index the correct axis.
+                // Mathematically close to the Phase 1A masked path; top-k picks
+                // the k largest channels per token while tau picks all above-
+                // threshold channels (variable count per token). Quality
+                // validated at the matched operating sparsity rate.
+                // β.0: sparse up_proj only; down_proj remains dense (active
+                // entries scattered back into a [d_ff, 1] zero vector). β.1
+                // will gather down's d_ff axis for full sparse decode.
+                if (clr_aamlp_decode) {
+                    const int     k       = (int) hparams.clr_activation_k[il];
+                    const int64_t d_ff    = cur->ne[0];
+                    const int64_t n_toks  = cur->ne[1];   // == 1 in this branch
+
+                    ggml_tensor * silu = ggml_silu(ctx0, cur);  // [d_ff, n_toks]
+                    cb(silu, "ffn_silu_clr_b", il);
+
+                    // Top-k indices into d_ff (per token). Shape [k, n_toks].
+                    ggml_tensor * top_idx = ggml_top_k(ctx0, silu, k);
+                    cb(top_idx, "ffn_topk_clr_b", il);
+
+                    // Phase 1C: fused gather + smaller matmul on the up weight,
+                    // staying quantized through the gather (no f32 materialization).
+                    // Falls back to the β.0 get_rows + mul_mat path if the
+                    // fused op rejects this weight type — the Metal backend
+                    // currently supports Q3_K only, and other backends abort.
+                    ggml_tensor * up_active;
+                    if (up->type == GGML_TYPE_Q3_K) {
+                        // ggml_clr_mul_mat_sparse(W, x, idx) computes
+                        //   y[i, t] = sum_m W[m, idx[i]] * x[m, t]
+                        // with shape [k, n_toks].
+                        up_active = ggml_clr_mul_mat_sparse(ctx0, up, ffn_input, top_idx);
+                        cb(up_active, "ffn_up_active_clr_c", il);
+                    } else {
+                        // β.0 fallback: ggml_get_rows materializes f32 weights;
+                        // slower than dense on quantized but correct on f16.
+                        ggml_tensor * up_W_sub = ggml_get_rows(ctx0, up, top_idx);
+                        cb(up_W_sub, "ffn_up_W_sub_clr_b", il);
+                        up_active = ggml_mul_mat(ctx0, up_W_sub, ffn_input);
+                        cb(up_active, "ffn_up_active_clr_b", il);
+                    }
+
+                    if (up_b) {
+                        up_active = ggml_add(ctx0, up_active,
+                            ggml_get_rows(ctx0, up_b, top_idx));
+                    }
+                    if (up_s) {
+                        up_active = ggml_mul(ctx0, up_active,
+                            ggml_get_rows(ctx0, up_s, top_idx));
+                    }
+
+                    // β.0: scatter active up values into a dense [d_ff, n_toks]
+                    // zero vector and let down_proj proceed as the standard
+                    // dense matmul. This saves the up_proj compute (kxd_model
+                    // instead of d_ff×d_model) but leaves down dense. β.1 will
+                    // revisit down sparsity once a non-permuting gather path
+                    // is available; ggml_get_rows on a permuted view does not
+                    // honour Metal's contiguous-row assumption.
+                    //
+                    // Build a fresh [d_ff, n_toks] zero destination. ggml_scale
+                    // (silu, 0) allocates a new tensor (via ggml_dup_tensor) —
+                    // we cannot use ggml_fill on a view of silu because that
+                    // would write zeros into silu's storage before the final
+                    // ggml_mul below reads silu.
+                    ggml_tensor * dest = ggml_scale(ctx0, silu, 0.0f);
+
+                    // Reshape dest and up_active so d_ff and k sit on ne[1]
+                    // (set_rows scatters along ne[1]).
+                    //   dest_v       : [1, d_ff, n_toks]
+                    //   up_active_v  : [1, k,    n_toks]
+                    ggml_tensor * dest_v      = ggml_reshape_3d(ctx0, dest,      1, d_ff, n_toks);
+                    ggml_tensor * up_active_v = ggml_reshape_3d(ctx0, up_active, 1, k,    n_toks);
+
+                    // Scatter active up values into the [1, d_ff, n_toks] zero
+                    // tensor at top-k indices.
+                    ggml_tensor * up_full_v = ggml_set_rows(ctx0, dest_v, up_active_v, top_idx);
+                    ggml_tensor * up_full   = ggml_reshape_2d(ctx0, up_full_v, d_ff, n_toks);
+                    cb(up_full, "ffn_up_scatter_clr_b", il);
+
+                    // hidden = silu * up_full. Inactive d_ff positions are 0
+                    // in up_full, so this is silu_sub * up_active at active
+                    // positions and 0 elsewhere — equivalent to scatter+mask.
+                    cur = ggml_mul(ctx0, silu, up_full);
+                    cb(cur, "ffn_swiglu_clr_b", il);
+
+                    type_gate = LLM_FFN_SEQ;
+                    break;
                 }
 
                 // CLR activation-aware MLP: when per-layer tau is set, replace

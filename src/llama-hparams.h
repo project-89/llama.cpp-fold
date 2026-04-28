@@ -231,6 +231,13 @@ struct llama_hparams {
     std::array<float, LLAMA_MAX_LAYERS> clr_activation_tau;
     bool     clr_has_activation_tau = false;
 
+    // CLR activation-aware MLP per-layer top-k active counts. Companion
+    // to clr_activation_tau: tau is the threshold, k is the per-token
+    // active channel count for the Phase 1B sparse decode kernel.
+    // 0 = sparse top-k path disabled for that layer.
+    std::array<uint32_t, LLAMA_MAX_LAYERS> clr_activation_k;
+    bool     clr_has_activation_k = false;
+
     // xIELU
     std::array<float, LLAMA_MAX_LAYERS> xielu_alpha_n;
     std::array<float, LLAMA_MAX_LAYERS> xielu_alpha_p;

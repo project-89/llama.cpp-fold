@@ -2710,6 +2710,45 @@ void llama_model::load_hparams(llama_model_loader & ml) {
         }
     }
 
+    // CLR activation-aware MLP per-layer top-k active counts.
+    // Companion to clr_activation_tau. Phase 1B sparse decode kernel uses
+    // ggml_top_k(k) to select active channels per token. 0 = disabled for
+    // that layer (fall back to Phase 1A masked dense).
+    {
+        std::fill(hparams.clr_activation_k.begin(),
+                  hparams.clr_activation_k.end(), 0u);
+        hparams.clr_has_activation_k = false;
+
+        std::vector<uint32_t> k_arr;
+        std::string key = llm_arch_name(arch) + std::string(".clr.activation_k");
+        if (ml.get_arr(key, k_arr, false)) {
+            const uint32_t n_layer = hparams.n_layer;
+            if (k_arr.size() >= n_layer) {
+                uint32_t n_active = 0;
+                uint32_t min_k = UINT32_MAX, max_k = 0, sum_k = 0;
+                for (uint32_t il = 0; il < n_layer; il++) {
+                    const uint32_t k = k_arr[il];
+                    hparams.clr_activation_k[il] = k;
+                    if (k > 0) {
+                        n_active++;
+                        sum_k += k;
+                        if (k > max_k) max_k = k;
+                        if (k < min_k) min_k = k;
+                    }
+                }
+                if (n_active > 0) {
+                    hparams.clr_has_activation_k = true;
+                    LLAMA_LOG_INFO("%s: CLR: activation-aware MLP k loaded for %u/%u layers (mean=%.1f, min=%u, max=%u)\n",
+                                   __func__, n_active, n_layer,
+                                   (float) sum_k / n_active, min_k, max_k);
+                }
+            } else {
+                LLAMA_LOG_WARN("%s: CLR: activation_k array length %zu < n_layer %u; ignoring\n",
+                               __func__, k_arr.size(), n_layer);
+            }
+        }
+    }
+
     // CLR: per-layer alive head counts (for compact Q/O projections)
     // When present, n_head_arr is updated to reflect the actual (compacted)
     // head count. The Q/O weight tensors in the GGUF have matching dimensions.
