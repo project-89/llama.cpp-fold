@@ -406,6 +406,9 @@ namespace GGUFMeta {
     // Used for PLM head-cluster sidecar.
     template bool llama_model_loader::get_arr<uint32_t>(const std::string & key, std::vector<uint32_t> & result, bool required);
 
+    // CLR: std::vector<float> for activation-aware MLP per-layer tau sidecar.
+    template bool llama_model_loader::get_arr<float>(const std::string & key, std::vector<float> & result, bool required);
+
     template<typename T>
     bool llama_model_loader::get_key(const std::string & key, T & result, bool required) {
         auto it = kv_overrides.find(key);

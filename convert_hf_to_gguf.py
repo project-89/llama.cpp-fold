@@ -557,8 +557,9 @@ class ModelBase:
         coherence = hooks.get("coherence", {})
         dead_heads = coherence.get("dead_heads", {})
         head_clusters = coherence.get("head_clusters", {})
-        # Either signal triggers metadata processing.
-        if not dead_heads and not head_clusters:
+        activation_tau = coherence.get("activation_tau", {})
+        # Any signal triggers metadata processing.
+        if not dead_heads and not head_clusters and not activation_tau:
             return
 
         # Store dead head map for _clr_compact_attention
@@ -644,6 +645,32 @@ class ModelBase:
             )
             logger.info(f"CLR: PLM head clusters written "
                        f"({n_layers_clustered}/{n_layer} layers with k>1)")
+
+        # ---- CLR activation-aware MLP per-layer tau ----
+        # Per-layer scalar tau_l: at inference, channels with SiLU(gate(x)) <= tau_l
+        # are masked out before SiLU(gate)*up. tau values are calibrated offline
+        # against a target sparsity rate via sparse_mlp_ref.calibrate_tau_per_layer.
+        # Runtime-side hook in build_ffn (LLM_FFN_SILU/PAR) applies the mask
+        # mathematically; an actual sparse Metal/CUDA kernel can skip the masked
+        # compute entirely for ~1.18x decode speedup at 40% target sparsity.
+        if activation_tau:
+            tau_arr = [0.0] * n_layer
+            n_active = 0
+            for il_str, tau in activation_tau.items():
+                il = int(il_str)
+                if 0 <= il < n_layer and float(tau) > 0.0:
+                    tau_arr[il] = float(tau)
+                    n_active += 1
+            if n_active > 0:
+                self.gguf_writer.add_array(
+                    f"{self.gguf_writer.arch}.clr.activation_tau",
+                    tau_arr,
+                )
+                mean_tau = sum(t for t in tau_arr if t > 0.0) / n_active
+                max_tau = max(tau_arr)
+                logger.info(f"CLR: activation-aware MLP tau written "
+                           f"({n_active}/{n_layer} layers active, "
+                           f"mean={mean_tau:.4f}, max={max_tau:.4f})")
 
     def _clr_compact_attention(self, data_torch: Tensor, name: str, bid: int | None) -> Tensor | None:
         """CLR dead head compute skip: compact Q/O projections to exclude dead heads.

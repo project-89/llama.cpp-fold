@@ -2673,6 +2673,43 @@ void llama_model::load_hparams(llama_model_loader & ml) {
         }
     }
 
+    // CLR activation-aware MLP per-layer tau thresholds.
+    // Per-layer scalar tau_l. At inference, channels with |SiLU(gate)| <= tau_l
+    // are masked out. Calibrated offline; 0.0 means disabled for that layer.
+    {
+        std::fill(hparams.clr_activation_tau.begin(),
+                  hparams.clr_activation_tau.end(), 0.0f);
+        hparams.clr_has_activation_tau = false;
+
+        std::vector<float> tau_arr;
+        std::string key = llm_arch_name(arch) + std::string(".clr.activation_tau");
+        if (ml.get_arr(key, tau_arr, false)) {
+            const uint32_t n_layer = hparams.n_layer;
+            if (tau_arr.size() >= n_layer) {
+                uint32_t n_active = 0;
+                float max_tau = 0.0f, sum_tau = 0.0f;
+                for (uint32_t il = 0; il < n_layer; il++) {
+                    const float t = tau_arr[il];
+                    hparams.clr_activation_tau[il] = t;
+                    if (t > 0.0f) {
+                        n_active++;
+                        sum_tau += t;
+                        if (t > max_tau) max_tau = t;
+                    }
+                }
+                if (n_active > 0) {
+                    hparams.clr_has_activation_tau = true;
+                    LLAMA_LOG_INFO("%s: CLR: activation-aware MLP tau loaded for %u/%u layers (mean=%.4f, max=%.4f)\n",
+                                   __func__, n_active, n_layer,
+                                   sum_tau / n_active, max_tau);
+                }
+            } else {
+                LLAMA_LOG_WARN("%s: CLR: activation_tau array length %zu < n_layer %u; ignoring\n",
+                               __func__, tau_arr.size(), n_layer);
+            }
+        }
+    }
+
     // CLR: per-layer alive head counts (for compact Q/O projections)
     // When present, n_head_arr is updated to reflect the actual (compacted)
     // head count. The Q/O weight tensors in the GGUF have matching dimensions.

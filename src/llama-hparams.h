@@ -224,6 +224,13 @@ struct llama_hparams {
     std::array<std::array<uint8_t, CLR_HEAD_CLUSTER_MAX_HEADS>, LLAMA_MAX_LAYERS> clr_head_cluster;
     bool     clr_has_head_clusters = false;
 
+    // CLR activation-aware MLP per-layer tau thresholds. Channels with
+    // |SiLU(gate(x))| <= tau_l are masked out at inference. Calibrated
+    // offline against a target sparsity rate; 0.0 = activation-aware
+    // disabled for that layer.
+    std::array<float, LLAMA_MAX_LAYERS> clr_activation_tau;
+    bool     clr_has_activation_tau = false;
+
     // xIELU
     std::array<float, LLAMA_MAX_LAYERS> xielu_alpha_n;
     std::array<float, LLAMA_MAX_LAYERS> xielu_alpha_p;

@@ -358,6 +358,14 @@ enum llm_kv {
     // u8 array of length n_layer × n_head_max; cluster IDs in [0, k_per_layer).
     // Enables runtime cluster-batched attention and KV-share-within-cluster.
     LLM_KV_CLR_HEAD_CLUSTER,
+
+    // CLR activation-aware MLP tau (per-layer thresholds for runtime sparsity).
+    // Each layer has a scalar tau_l calibrated against a target sparsity rate
+    // (see sparse_mlp_ref.calibrate_tau_per_layer). At inference time, channels
+    // with |SiLU(gate(x))| <= tau_l are masked out before contributing to the
+    // residual stream. Storage is a flat float array of length n_layer.
+    // Enables runtime activation-aware sparse MLP kernels.
+    LLM_KV_CLR_ACTIVATION_TAU,
 };
 
 enum llm_tensor {

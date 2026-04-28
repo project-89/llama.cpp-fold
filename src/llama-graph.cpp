@@ -1138,8 +1138,27 @@ ggml_tensor * llm_graph_context::build_ffn(
                     }
                 }
 
-                cur = ggml_swiglu_split(ctx0, cur, tmp);
-                cb(cur, "ffn_swiglu", il);
+                // CLR activation-aware MLP: when per-layer tau is set, replace
+                // the fused SiLU(gate)*up with a masked variant that zeros out
+                // channels where SiLU(gate) <= tau. Mathematically equivalent
+                // to a sparse top-K-style MLP. Foundation for an actual sparse
+                // Metal/CUDA kernel that can skip the masked compute (Phase 1B).
+                if (hparams.clr_has_activation_tau && il >= 0 &&
+                        il < (int) hparams.clr_activation_tau.size() &&
+                        hparams.clr_activation_tau[il] > 0.0f) {
+                    const float tau = hparams.clr_activation_tau[il];
+                    ggml_tensor * silu = ggml_silu(ctx0, cur);
+                    cb(silu, "ffn_silu_clr", il);
+                    ggml_tensor * diff = ggml_scale_bias(ctx0, silu, 1.0f, -tau);
+                    ggml_tensor * mask = ggml_step(ctx0, diff);
+                    cb(mask, "ffn_clr_aamlp_mask", il);
+                    silu = ggml_mul(ctx0, silu, mask);
+                    cur  = ggml_mul(ctx0, silu, tmp);
+                    cb(cur, "ffn_swiglu_clr_aamlp", il);
+                } else {
+                    cur = ggml_swiglu_split(ctx0, cur, tmp);
+                    cb(cur, "ffn_swiglu", il);
+                }
                 type_gate = LLM_FFN_SEQ;
             } else {
                 cur = ggml_silu(ctx0, cur);
