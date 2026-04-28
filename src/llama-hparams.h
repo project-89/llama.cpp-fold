@@ -238,6 +238,20 @@ struct llama_hparams {
     std::array<uint32_t, LLAMA_MAX_LAYERS> clr_activation_k;
     bool     clr_has_activation_k = false;
 
+    // CLR Phase 1D — per-(layer, expert) activation-aware MLP metadata for
+    // MoE models. Used by the Phase 1D MoE-experts sparse decode kernel;
+    // falls back to per-layer scalars (above) when these arrays are empty
+    // (clr_has_activation_*_per_expert == false). Storage caps n_expert at
+    // CLR_PER_EXPERT_MAX_EXPERTS so the hparams struct stays trivially
+    // copyable (kept as fixed std::array, not std::vector). Models with
+    // more experts than the cap will skip loading per-expert metadata
+    // and a warning is logged.
+    static constexpr uint32_t CLR_PER_EXPERT_MAX_EXPERTS = 128;
+    std::array<std::array<float, CLR_PER_EXPERT_MAX_EXPERTS>, LLAMA_MAX_LAYERS>    clr_activation_tau_per_expert;
+    std::array<std::array<uint32_t, CLR_PER_EXPERT_MAX_EXPERTS>, LLAMA_MAX_LAYERS> clr_activation_k_per_expert;
+    bool     clr_has_activation_tau_per_expert = false;
+    bool     clr_has_activation_k_per_expert   = false;
+
     // xIELU
     std::array<float, LLAMA_MAX_LAYERS> xielu_alpha_n;
     std::array<float, LLAMA_MAX_LAYERS> xielu_alpha_p;

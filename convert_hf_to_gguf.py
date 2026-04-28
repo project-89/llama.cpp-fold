@@ -559,9 +559,15 @@ class ModelBase:
         head_clusters = coherence.get("head_clusters", {})
         activation_tau = coherence.get("activation_tau", {})
         activation_k = coherence.get("activation_k", {})
+        # CLR Phase 1D — per-(layer, expert) variants for MoE models.
+        # Nested dicts {layer_idx_str: {expert_idx_str: value}}.
+        activation_tau_per_expert = coherence.get("activation_tau_per_expert", {})
+        activation_k_per_expert   = coherence.get("activation_k_per_expert",   {})
         # Any signal triggers metadata processing.
         if (not dead_heads and not head_clusters
-                and not activation_tau and not activation_k):
+                and not activation_tau and not activation_k
+                and not activation_tau_per_expert
+                and not activation_k_per_expert):
             return
 
         # Store dead head map for _clr_compact_attention
@@ -700,6 +706,68 @@ class ModelBase:
                            f"({n_active_k}/{n_layer} layers active, "
                            f"mean={mean_k:.1f}, "
                            f"min={min(active_ks)}, max={max(active_ks)})")
+
+        # ---- CLR Phase 1D — per-(layer, expert) activation_tau / k ----
+        # MoE-only metadata. Stored as flat row-major n_layer * n_expert
+        # arrays (indexed v[il * n_expert + ie]). Loaded by the Phase 1D
+        # MoE-experts sparse decode kernel; runtime falls back to the
+        # per-layer scalars (activation_tau / activation_k) when these are
+        # absent or for the dense FFN path of mixed dense/MoE architectures.
+        n_expert = int(self.hparams.get("num_experts",
+                       self.hparams.get("num_local_experts",
+                       self.hparams.get("n_experts", 0)))) or 0
+        if (activation_tau_per_expert or activation_k_per_expert) and n_expert > 0:
+            if activation_tau_per_expert:
+                tau_arr_pe = [0.0] * (n_layer * n_expert)
+                n_active_tau_pe = 0
+                for il_str, expert_dict in activation_tau_per_expert.items():
+                    il = int(il_str)
+                    if not (0 <= il < n_layer):
+                        continue
+                    if not isinstance(expert_dict, dict):
+                        continue
+                    for ie_str, tau in expert_dict.items():
+                        ie = int(ie_str)
+                        if 0 <= ie < n_expert and float(tau) > 0.0:
+                            tau_arr_pe[il * n_expert + ie] = float(tau)
+                            n_active_tau_pe += 1
+                if n_active_tau_pe > 0:
+                    self.gguf_writer.add_array(
+                        f"{self.gguf_writer.arch}.clr.activation_tau_per_expert",
+                        tau_arr_pe,
+                    )
+                    active_taus_pe = [t for t in tau_arr_pe if t > 0.0]
+                    mean_tau_pe = sum(active_taus_pe) / n_active_tau_pe
+                    max_tau_pe  = max(active_taus_pe)
+                    logger.info(f"CLR: activation-aware MLP tau_per_expert written "
+                               f"({n_active_tau_pe}/{n_layer * n_expert} (layer,expert) pairs, "
+                               f"mean={mean_tau_pe:.4f}, max={max_tau_pe:.4f})")
+
+            if activation_k_per_expert:
+                k_arr_pe = [0] * (n_layer * n_expert)
+                n_active_k_pe = 0
+                for il_str, expert_dict in activation_k_per_expert.items():
+                    il = int(il_str)
+                    if not (0 <= il < n_layer):
+                        continue
+                    if not isinstance(expert_dict, dict):
+                        continue
+                    for ie_str, k in expert_dict.items():
+                        ie = int(ie_str)
+                        if 0 <= ie < n_expert and int(k) > 0:
+                            k_arr_pe[il * n_expert + ie] = int(k)
+                            n_active_k_pe += 1
+                if n_active_k_pe > 0:
+                    self.gguf_writer.add_array(
+                        f"{self.gguf_writer.arch}.clr.activation_k_per_expert",
+                        k_arr_pe,
+                    )
+                    active_ks_pe = [k for k in k_arr_pe if k > 0]
+                    mean_k_pe = sum(active_ks_pe) / n_active_k_pe
+                    logger.info(f"CLR: activation-aware MLP k_per_expert written "
+                               f"({n_active_k_pe}/{n_layer * n_expert} (layer,expert) pairs, "
+                               f"mean={mean_k_pe:.1f}, "
+                               f"min={min(active_ks_pe)}, max={max(active_ks_pe)})")
 
     def _clr_compact_attention(self, data_torch: Tensor, name: str, bid: int | None) -> Tensor | None:
         """CLR dead head compute skip: compact Q/O projections to exclude dead heads.

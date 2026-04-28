@@ -2749,6 +2749,96 @@ void llama_model::load_hparams(llama_model_loader & ml) {
         }
     }
 
+    // CLR Phase 1D — per-(layer, expert) activation_tau / activation_k for
+    // MoE models. GGUF stores them as flat row-major arrays of length
+    // n_layer * n_expert (indexed as v[il * n_expert + ie]); we copy into
+    // a fixed-size 2D array for trivial-copyability. Loader is a no-op for
+    // dense models (n_expert == 0), GGUFs that omit these keys, or models
+    // whose n_expert exceeds CLR_PER_EXPERT_MAX_EXPERTS (warns + skips).
+    {
+        for (auto & row : hparams.clr_activation_tau_per_expert) row.fill(0.0f);
+        for (auto & row : hparams.clr_activation_k_per_expert)   row.fill(0u);
+        hparams.clr_has_activation_tau_per_expert = false;
+        hparams.clr_has_activation_k_per_expert   = false;
+
+        const uint32_t n_layer  = hparams.n_layer;
+        const uint32_t n_expert = hparams.n_expert;
+        const size_t   expected = (size_t) n_layer * (size_t) n_expert;
+        const uint32_t max_exp  = llama_hparams::CLR_PER_EXPERT_MAX_EXPERTS;
+
+        if (n_expert > 0 && expected > 0) {
+            if (n_expert > max_exp) {
+                LLAMA_LOG_WARN("%s: CLR: per-expert activation metadata cap=%u < n_expert=%u; skipping load\n",
+                               __func__, max_exp, n_expert);
+            } else {
+                // tau_per_expert
+                {
+                    std::vector<float> tau_arr;
+                    std::string key = llm_arch_name(arch) + std::string(".clr.activation_tau_per_expert");
+                    if (ml.get_arr(key, tau_arr, false)) {
+                        if (tau_arr.size() >= expected) {
+                            uint32_t n_active = 0;
+                            float    max_tau  = 0.0f;
+                            double   sum_tau  = 0.0;
+                            for (uint32_t il = 0; il < n_layer; il++) {
+                                for (uint32_t ie = 0; ie < n_expert; ie++) {
+                                    const float t = tau_arr[(size_t) il * n_expert + ie];
+                                    hparams.clr_activation_tau_per_expert[il][ie] = t;
+                                    if (t > 0.0f) {
+                                        n_active++;
+                                        sum_tau += t;
+                                        if (t > max_tau) max_tau = t;
+                                    }
+                                }
+                            }
+                            if (n_active > 0) {
+                                hparams.clr_has_activation_tau_per_expert = true;
+                                LLAMA_LOG_INFO("%s: CLR: activation-aware MLP tau_per_expert loaded for %u/%zu (layer,expert) pairs (mean=%.4f, max=%.4f)\n",
+                                               __func__, n_active, expected,
+                                               (float)(sum_tau / n_active), max_tau);
+                            }
+                        } else {
+                            LLAMA_LOG_WARN("%s: CLR: activation_tau_per_expert array length %zu < expected %zu (n_layer=%u * n_expert=%u); ignoring\n",
+                                           __func__, tau_arr.size(), expected, n_layer, n_expert);
+                        }
+                    }
+                }
+                // k_per_expert
+                {
+                    std::vector<uint32_t> k_arr;
+                    std::string key = llm_arch_name(arch) + std::string(".clr.activation_k_per_expert");
+                    if (ml.get_arr(key, k_arr, false)) {
+                        if (k_arr.size() >= expected) {
+                            uint32_t n_active = 0, min_k = UINT32_MAX, max_k = 0;
+                            uint64_t sum_k = 0;
+                            for (uint32_t il = 0; il < n_layer; il++) {
+                                for (uint32_t ie = 0; ie < n_expert; ie++) {
+                                    const uint32_t k = k_arr[(size_t) il * n_expert + ie];
+                                    hparams.clr_activation_k_per_expert[il][ie] = k;
+                                    if (k > 0) {
+                                        n_active++;
+                                        sum_k += k;
+                                        if (k > max_k) max_k = k;
+                                        if (k < min_k) min_k = k;
+                                    }
+                                }
+                            }
+                            if (n_active > 0) {
+                                hparams.clr_has_activation_k_per_expert = true;
+                                LLAMA_LOG_INFO("%s: CLR: activation-aware MLP k_per_expert loaded for %u/%zu (layer,expert) pairs (mean=%.1f, min=%u, max=%u)\n",
+                                               __func__, n_active, expected,
+                                               (float)((double) sum_k / n_active), min_k, max_k);
+                            }
+                        } else {
+                            LLAMA_LOG_WARN("%s: CLR: activation_k_per_expert array length %zu < expected %zu (n_layer=%u * n_expert=%u); ignoring\n",
+                                           __func__, k_arr.size(), expected, n_layer, n_expert);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // CLR: per-layer alive head counts (for compact Q/O projections)
     // When present, n_head_arr is updated to reflect the actual (compacted)
     // head count. The Q/O weight tensors in the GGUF have matching dimensions.

@@ -343,6 +343,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_CLR_HEAD_CLUSTER,      "%s.clr.head_cluster"  },
     { LLM_KV_CLR_ACTIVATION_TAU,    "%s.clr.activation_tau" },
     { LLM_KV_CLR_ACTIVATION_K,      "%s.clr.activation_k"   },
+    { LLM_KV_CLR_ACTIVATION_TAU_PER_EXPERT, "%s.clr.activation_tau_per_expert" },
+    { LLM_KV_CLR_ACTIVATION_K_PER_EXPERT,   "%s.clr.activation_k_per_expert"   },
 
     // deprecated
     { LLM_KV_TOKENIZER_PREFIX_ID, "tokenizer.ggml.prefix_token_id" },

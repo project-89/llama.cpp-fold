@@ -375,6 +375,15 @@ enum llm_kv {
     // flat uint32 array of length n_layer; 0 = sparse path disabled for
     // that layer (fall back to Phase 1A masked dense).
     LLM_KV_CLR_ACTIVATION_K,
+
+    // CLR Phase 1D — per-(layer, expert) activation-aware MLP metadata for
+    // MoE models. Layout: flat row-major arrays of length n_layer * n_expert
+    // indexed as v[il * n_expert + ie]. The dense FFN path keeps using
+    // CLR_ACTIVATION_TAU / CLR_ACTIVATION_K (per-layer scalars); MoE expert
+    // path indexes per-(layer, expert). 0 / 0.0 entries fall back to dense
+    // for that (layer, expert) pair.
+    LLM_KV_CLR_ACTIVATION_TAU_PER_EXPERT,
+    LLM_KV_CLR_ACTIVATION_K_PER_EXPERT,
 };
 
 enum llm_tensor {
