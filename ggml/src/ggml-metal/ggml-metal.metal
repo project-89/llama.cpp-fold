@@ -7771,7 +7771,12 @@ kernel void kernel_mul_mv_id_q3_K_f32_sparse(
     };
 
     // Defer to the Phase 1C sparse impl, but on the per-expert subset.
-    kernel_mul_mv_q3_K_f32_sparse_impl<N_R0_Q3_K, constant ggml_metal_kargs_mul_mv &>(
+    // args0 lives in the thread (stack) address space, not constant — so
+    // template arg #1 (args_t) must match a thread-space reference. Letting
+    // the compiler deduce args_t works; an explicit `thread ... &` is also
+    // fine. The Phase 1C host kernel's `constant ... &` instantiation
+    // remains correct for the kernel signature where args is constant.
+    kernel_mul_mv_q3_K_f32_sparse_impl<N_R0_Q3_K, thread ggml_metal_kargs_mul_mv &>(
         args0,
         /* src0 */ src0_cur,
         /* src1 */ src1_cur,

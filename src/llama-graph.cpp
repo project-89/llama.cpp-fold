@@ -1568,6 +1568,42 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * up = nullptr;
     ggml_tensor * experts = nullptr;
 
+    // CLR Phase 1D — MoE-experts sparse decode detection. Active when:
+    //   - LLM_FFN_SILU + separate gate/up path (not merged gate_up_exps)
+    //   - Decode (n_tokens=1: cur->ne[2]==1 after the reshape above)
+    //   - Q3_K up_exps + per-(layer, expert) activation_k metadata loaded
+    //   - At least one expert in this layer has k > 0
+    //   - weight_before_ffn is false (LLAMA4 path skips the sparse opt for now)
+    bool clr_aamlp_decode_moe = false;
+    int  clr_k_l = 0;  // per-layer K used for ggml_top_k + ggml_clr_mul_mat_id_sparse
+    if (type_op == LLM_FFN_SILU
+            && !gate_up_exps
+            && gate_exps && up_exps && down_exps
+            && cur->ne[2] == 1                     // decode: single token
+            && !weight_before_ffn
+            && hparams.clr_has_activation_k_per_expert
+            && up_exps->type == GGML_TYPE_Q3_K
+            && il >= 0 && il < (int) LLAMA_MAX_LAYERS) {
+        // Pick a single per-layer K for this dispatch. The kernel uses the
+        // same K for every expert in this layer; we choose the max k across
+        // active experts so we don't undersample any. Experts whose top-k
+        // selection in idx[] points to columns we shouldn't use will have
+        // those activations contribute 0 via the silu * up_full multiply.
+        const uint32_t n_exp_cap =
+            std::min<uint32_t>(n_expert,
+                               llama_hparams::CLR_PER_EXPERT_MAX_EXPERTS);
+        uint32_t kmax = 0;
+        for (uint32_t ie = 0; ie < n_exp_cap; ie++) {
+            const uint32_t k_e = hparams.clr_activation_k_per_expert[il][ie];
+            if (k_e > kmax) kmax = k_e;
+        }
+        if (kmax > 0) {
+            clr_k_l = (int) kmax;
+            clr_aamlp_decode_moe = true;
+        }
+    }
+    ggml_tensor * ffn_input_moe = cur;  // saved [n_embd, 1, n_tokens] input
+
     if (gate_up_exps) {
         // merged gate_up path: one mul_mat_id, then split into gate and up views
         ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts); // [n_ff*2, n_expert_used, n_tokens]
@@ -1594,21 +1630,36 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(up, "ffn_moe_up", il);
     } else {
         // separate gate and up path
-        up = build_lora_mm_id(up_exps, cur, selected_experts); // [n_ff, n_expert_used, n_tokens]
-        cb(up, "ffn_moe_up", il);
-
-        if (up_exps_b) {
-            up = ggml_add_id(ctx0, up, up_exps_b, selected_experts);
-            cb(up, "ffn_moe_up_biased", il);
+        if (clr_aamlp_decode_moe) {
+            // CLR Phase 1D: defer up_exps matmul. The sparse-decode branch
+            // below uses ggml_clr_mul_mat_id_sparse with gathered weight
+            // rows from up_exps and feeds the result directly into hidden,
+            // skipping the full dense up matmul. up_exps_b / up_exps_s are
+            // not yet supported in the sparse path; if either is present
+            // we drop back to the dense path.
+            if (up_exps_b || up_exps_s) {
+                clr_aamlp_decode_moe = false;
+            } else {
+                up = nullptr;
+            }
         }
+        if (!clr_aamlp_decode_moe) {
+            up = build_lora_mm_id(up_exps, cur, selected_experts); // [n_ff, n_expert_used, n_tokens]
+            cb(up, "ffn_moe_up", il);
 
-        // apply per-expert scale2 to up
-        if (up_exps_s) {
-            ggml_tensor * s = ggml_reshape_3d(ctx0, up_exps_s, 1, n_expert, 1);
-            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
-            s = ggml_get_rows(ctx0, s, selected_experts); // [1, n_expert_used, n_tokens]
-            up = ggml_mul(ctx0, up, s);
-            cb(up, "ffn_moe_up_scaled", il);
+            if (up_exps_b) {
+                up = ggml_add_id(ctx0, up, up_exps_b, selected_experts);
+                cb(up, "ffn_moe_up_biased", il);
+            }
+
+            // apply per-expert scale2 to up
+            if (up_exps_s) {
+                ggml_tensor * s = ggml_reshape_3d(ctx0, up_exps_s, 1, n_expert, 1);
+                s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+                s = ggml_get_rows(ctx0, s, selected_experts); // [1, n_expert_used, n_tokens]
+                up = ggml_mul(ctx0, up, s);
+                cb(up, "ffn_moe_up_scaled", il);
+            }
         }
 
         if (gate_exps) {
@@ -1658,7 +1709,57 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 }
             }
 
-            if (has_gate) {
+            if (clr_aamlp_decode_moe) {
+                // CLR Phase 1D MoE-experts sparse decode path. cur here is
+                // the gate output [n_ff, n_expert_used, n_tokens]. Pipeline:
+                //   silu = SiLU(gate)
+                //   top_idx = ggml_top_k(silu, K)        // [K, n_eu, n_t]
+                //   up_active = clr_mul_mat_id_sparse(up_exps, x, ids, top_idx)
+                //                                        // [K, n_eu, n_t]
+                //   silu_sub = gather(silu, top_idx)     // [K, n_eu, n_t]
+                //   hidden_sub = silu_sub * up_active    // [K, n_eu, n_t]
+                //   cur = scatter(hidden_sub, top_idx)   // [d_ff, n_eu, n_t]
+                // Down_proj then runs on the scattered cur as standard
+                // ggml_mul_mat_id below.
+                ggml_tensor * silu = ggml_silu(ctx0, cur);
+                cb(silu, "ffn_moe_silu_clr_d", il);
+
+                const int     k_l   = clr_k_l;
+                const int64_t d_ff  = silu->ne[0];
+                const int64_t n_eu  = silu->ne[1];
+                const int64_t n_tok = silu->ne[2];
+
+                // Top-k over the d_ff axis, per (token, expert): [K, n_eu, n_tok].
+                ggml_tensor * top_idx = ggml_top_k(ctx0, silu, k_l);
+                cb(top_idx, "ffn_moe_topk_clr_d", il);
+
+                // Fused sparse up_proj per (token, expert): [K, n_eu, n_tok].
+                ggml_tensor * up_active = ggml_clr_mul_mat_id_sparse(
+                    ctx0, up_exps, ffn_input_moe, selected_experts, top_idx);
+                cb(up_active, "ffn_moe_up_active_clr_d", il);
+
+                // Gather silu values at top_idx. silu has d_ff on ne[0];
+                // reshape to [1, d_ff, n_eu, n_tok] so get_rows can index
+                // along the d_ff axis (now ne[1] of the source).
+                ggml_tensor * silu_v    = ggml_reshape_4d(ctx0, silu, 1, d_ff, n_eu, n_tok);
+                ggml_tensor * silu_subv = ggml_get_rows(ctx0, silu_v, top_idx);
+                ggml_tensor * silu_sub  = ggml_reshape_3d(ctx0, silu_subv, k_l, n_eu, n_tok);
+
+                // hidden_sub = silu_sub * up_active, [K, n_eu, n_tok].
+                ggml_tensor * hidden_sub = ggml_mul(ctx0, silu_sub, up_active);
+                cb(hidden_sub, "ffn_moe_hidden_sub_clr_d", il);
+
+                // Scatter back to dense [d_ff, n_eu, n_tok] for down_proj.
+                // ggml_scale(silu, 0.0f) allocates a fresh zero tensor (a
+                // ggml_dup_tensor copy under the hood), so silu's storage
+                // is preserved; we already consumed silu via the gather.
+                ggml_tensor * dest         = ggml_scale(ctx0, silu, 0.0f);
+                ggml_tensor * dest_v       = ggml_reshape_4d(ctx0, dest,       1, d_ff, n_eu, n_tok);
+                ggml_tensor * hidden_sub_v = ggml_reshape_4d(ctx0, hidden_sub, 1, k_l,  n_eu, n_tok);
+                ggml_tensor * up_full_v    = ggml_set_rows(ctx0, dest_v, hidden_sub_v, top_idx);
+                cur = ggml_reshape_3d(ctx0, up_full_v, d_ff, n_eu, n_tok);
+                cb(cur, "ffn_moe_swiglu_clr_d", il);
+            } else if (has_gate) {
                 cur = ggml_swiglu_split(ctx0, cur, up);
                 cb(cur, "ffn_moe_swiglu", il);
             } else {
