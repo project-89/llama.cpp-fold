@@ -1569,21 +1569,34 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * experts = nullptr;
 
     // CLR Phase 1D — MoE-experts sparse decode detection. Active when:
-    //   - LLM_FFN_SILU + separate gate/up path (not merged gate_up_exps)
+    //   - LLM_FFN_SILU
     //   - Decode (n_tokens=1: cur->ne[2]==1 after the reshape above)
-    //   - Q3_K up_exps + per-(layer, expert) activation_k metadata loaded
+    //   - Per-(layer, expert) activation_k metadata loaded
     //   - At least one expert in this layer has k > 0
     //   - weight_before_ffn is false (LLAMA4 path skips the sparse opt for now)
-    bool clr_aamlp_decode_moe = false;
+    //   - Either:
+    //       (a) separate gate/up path with Q3_K up_exps, or
+    //       (b) merged gate_up_exps path with Q3_K weights — Phase 1D
+    //           splits at runtime via ggml_view_3d (Gemma 4 26B-A4B-it
+    //           uses this layout because MODEL_ARCH.GEMMA4 only lists
+    //           FFN_GATE_UP_EXP, not separate FFN_GATE_EXP / FFN_UP_EXP).
+    bool clr_aamlp_decode_moe        = false;
+    bool clr_aamlp_decode_moe_merged = false;
     int  clr_k_l = 0;  // per-layer K used for ggml_top_k + ggml_clr_mul_mat_id_sparse
     if (type_op == LLM_FFN_SILU
-            && !gate_up_exps
-            && gate_exps && up_exps && down_exps
             && cur->ne[2] == 1                     // decode: single token
             && !weight_before_ffn
             && hparams.clr_has_activation_k_per_expert
-            && up_exps->type == GGML_TYPE_Q3_K
-            && il >= 0 && il < (int) LLAMA_MAX_LAYERS) {
+            && il >= 0 && il < (int) LLAMA_MAX_LAYERS
+            && (
+                (!gate_up_exps && gate_exps && up_exps && down_exps
+                 && up_exps->type == GGML_TYPE_Q3_K)
+             ||
+                (gate_up_exps && down_exps
+                 && gate_up_exps->type == GGML_TYPE_Q3_K
+                 && (gate_up_exps->ne[1] % 2) == 0)
+            )) {
+        clr_aamlp_decode_moe_merged = (gate_up_exps != nullptr);
         // Pick a single per-layer K for this dispatch. The kernel uses the
         // same K for every expert in this layer; we choose the max k across
         // active experts so we don't undersample any. Experts whose top-k
@@ -1605,6 +1618,28 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * ffn_input_moe = cur;  // saved [n_embd, 1, n_tokens] input
 
     if (gate_up_exps) {
+        // CLR Phase 1D: defer the merged gate_up matmul. We compute gate
+        // alone via an ne[1]=n_ff view of gate_up_exps; the up half is
+        // consumed sparsely in the SwiGLU branch below via the new
+        // GGML_OP_CLR_MUL_MAT_ID_SPARSE op (which accepts the up-view
+        // directly as src0). This is the saving — we never compute the
+        // full up matmul.
+        if (clr_aamlp_decode_moe_merged) {
+            if (gate_up_exps_b || up_exps_s) {
+                // Sparse path doesn't yet fold biases / per-expert scale.
+                clr_aamlp_decode_moe = false;
+                clr_aamlp_decode_moe_merged = false;
+            } else {
+                const int64_t n_ff_l = gate_up_exps->ne[1] / 2;
+                ggml_tensor * gate_w_view = ggml_view_3d(ctx0, gate_up_exps,
+                    gate_up_exps->ne[0], n_ff_l, gate_up_exps->ne[2],
+                    gate_up_exps->nb[1], gate_up_exps->nb[2], 0);
+                cur = build_lora_mm_id(gate_w_view, cur, selected_experts); // [n_ff, n_expert_used, n_tokens]
+                cb(cur, "ffn_moe_gate", il);
+                up = nullptr;  // up consumed sparsely in the SILU case
+            }
+        }
+        if (!clr_aamlp_decode_moe_merged) {
         // merged gate_up path: one mul_mat_id, then split into gate and up views
         ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts); // [n_ff*2, n_expert_used, n_tokens]
         cb(gate_up, "ffn_moe_gate_up", il);
@@ -1628,6 +1663,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(cur, "ffn_moe_gate", il);
         up  = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
         cb(up, "ffn_moe_up", il);
+        }  // end !clr_aamlp_decode_moe_merged
     } else {
         // separate gate and up path
         if (clr_aamlp_decode_moe) {
@@ -1734,8 +1770,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 cb(top_idx, "ffn_moe_topk_clr_d", il);
 
                 // Fused sparse up_proj per (token, expert): [K, n_eu, n_tok].
+                // For merged gate_up_exps storage (e.g., Gemma 4 26B-A4B-it),
+                // build a view of just the up half of gate_up_exps and pass
+                // that as the weight tensor.
+                ggml_tensor * up_w = up_exps;
+                if (clr_aamlp_decode_moe_merged) {
+                    const int64_t n_ff_w = gate_up_exps->ne[1] / 2;
+                    up_w = ggml_view_3d(ctx0, gate_up_exps,
+                        gate_up_exps->ne[0], n_ff_w, gate_up_exps->ne[2],
+                        gate_up_exps->nb[1], gate_up_exps->nb[2],
+                        n_ff_w * gate_up_exps->nb[1]);
+                }
                 ggml_tensor * up_active = ggml_clr_mul_mat_id_sparse(
-                    ctx0, up_exps, ffn_input_moe, selected_experts, top_idx);
+                    ctx0, up_w, ffn_input_moe, selected_experts, top_idx);
                 cb(up_active, "ffn_moe_up_active_clr_d", il);
 
                 // Gather silu values at top_idx. silu has d_ff on ne[0];
