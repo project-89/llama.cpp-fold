@@ -385,6 +385,7 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_Q4_0,
     GGML_TYPE_Q4_1,
     GGML_TYPE_IQ4_NL,
+    GGML_TYPE_CLR1,
     GGML_TYPE_Q5_0,
     GGML_TYPE_Q5_1,
 };
@@ -1358,7 +1359,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CLR"));
     add_opt(common_arg(
         {"--clr-kv"},
-        "enable CLR per-layer KV cache quantization types from GGUF metadata",
+        "enable CLR per-layer KV cache quantization types from GGUF metadata or sidecar",
         [](common_params & params) {
             params.clr_enabled = true;
             params.clr_kv_enabled = true;

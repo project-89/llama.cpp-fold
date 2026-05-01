@@ -2593,6 +2593,24 @@ void dequantize_row_iq4_nl(const block_iq4_nl * GGML_RESTRICT x, float * GGML_RE
     }
 }
 
+void dequantize_row_clr1(const block_clr1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_CLR1 == 0);
+    const int64_t nb = k / QK_CLR1;
+
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+
+        for (int j = 0; j < QK_CLR1/32; ++j) {
+            const uint32_t qs = x[i].qs[j];
+            for (int b = 0; b < 32; ++b) {
+                y[32*j + b] = (qs & (1u << b)) ? d : -d;
+            }
+        }
+
+        y += QK_CLR1;
+    }
+}
+
 void dequantize_row_iq4_xs(const block_iq4_xs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
@@ -4851,6 +4869,51 @@ size_t quantize_iq4_nl(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
         qrow += nblock*sizeof(block_iq4_nl);
     }
     return nrow * nblock * sizeof(block_iq4_nl);
+}
+
+static void quantize_row_clr1_block(const float * GGML_RESTRICT x, block_clr1 * GGML_RESTRICT y) {
+    float sum_abs = 0.0f;
+    for (int i = 0; i < QK_CLR1; ++i) {
+        sum_abs += fabsf(x[i]);
+    }
+
+    const float d = sum_abs / QK_CLR1;
+    y->d = GGML_FP32_TO_FP16(d);
+
+    for (int j = 0; j < QK_CLR1/32; ++j) {
+        uint32_t qs = 0;
+        for (int b = 0; b < 32; ++b) {
+            qs |= (x[32*j + b] >= 0.0f ? 1u : 0u) << b;
+        }
+        y->qs[j] = qs;
+    }
+}
+
+size_t quantize_clr1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    GGML_ASSERT(n_per_row%QK_CLR1 == 0);
+    const int64_t nblock = n_per_row/QK_CLR1;
+    char * qrow = (char *) dst;
+
+    for (int64_t row = 0; row < nrow; ++row) {
+        block_clr1 * clr = (block_clr1 *) qrow;
+        for (int64_t ibl = 0; ibl < nblock; ++ibl) {
+            quantize_row_clr1_block(src + QK_CLR1*ibl, &clr[ibl]);
+        }
+        src += n_per_row;
+        qrow += nblock*sizeof(block_clr1);
+    }
+
+    return nrow * nblock * sizeof(block_clr1);
+}
+
+void quantize_row_clr1_ref(const float * GGML_RESTRICT x, block_clr1 * GGML_RESTRICT y, int64_t k) {
+    GGML_ASSERT(k%QK_CLR1 == 0);
+    const int64_t nblock = k/QK_CLR1;
+
+    for (int64_t ibl = 0; ibl < nblock; ++ibl) {
+        quantize_row_clr1_block(x + QK_CLR1*ibl, &y[ibl]);
+    }
 }
 
 //void quantize_row_iq4_nl_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {

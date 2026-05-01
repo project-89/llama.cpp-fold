@@ -2971,6 +2971,41 @@ llama_context * llama_init_from_model(
         }
     }
 
+    if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO && model->hparams.clr_has_kv_types) {
+        for (uint32_t il = 0; il < model->hparams.n_layer; ++il) {
+            const ggml_type layer_type_k = model->hparams.clr_kv_k_type[il] != 0 ? (ggml_type) model->hparams.clr_kv_k_type[il] : params.type_k;
+            const ggml_type layer_type_v = model->hparams.clr_kv_v_type[il] != 0 ? (ggml_type) model->hparams.clr_kv_v_type[il] : params.type_v;
+
+            if (ggml_is_quantized(layer_type_k)) {
+                const uint32_t blck_size = ggml_blck_size(layer_type_k);
+                if (model->hparams.n_embd_head_k(il) % blck_size != 0) {
+                    LLAMA_LOG_ERROR("%s: CLR layer %u K cache type %s with block size %u does not divide n_embd_head_k=%u\n",
+                        __func__, il, ggml_type_name(layer_type_k), blck_size, model->hparams.n_embd_head_k(il));
+                    return nullptr;
+                }
+            }
+
+            if (ggml_is_quantized(layer_type_v)) {
+                const uint32_t blck_size = ggml_blck_size(layer_type_v);
+                if (model->hparams.n_embd_head_v(il) % blck_size != 0) {
+                    LLAMA_LOG_ERROR("%s: CLR layer %u V cache type %s with block size %u does not divide n_embd_head_v=%u\n",
+                        __func__, il, ggml_type_name(layer_type_v), blck_size, model->hparams.n_embd_head_v(il));
+                    return nullptr;
+                }
+            }
+
+            if (layer_type_k == GGML_TYPE_CLR1 && layer_type_v != GGML_TYPE_IQ4_NL && layer_type_v != GGML_TYPE_F16) {
+                LLAMA_LOG_ERROR("%s: CLR layer %u K=clr1 currently requires V=iq4_nl or V=f16 for the Metal FlashAttention kernel\n", __func__, il);
+                return nullptr;
+            }
+
+            if (layer_type_v == GGML_TYPE_CLR1) {
+                LLAMA_LOG_ERROR("%s: CLR layer %u V=clr1 is not supported; clr1 is K-cache only\n", __func__, il);
+                return nullptr;
+            }
+        }
+    }
+
     if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO && ggml_is_quantized(params.type_v)) {
         const uint32_t blck_size = ggml_blck_size(params.type_v);
         for (uint32_t il = 0; il < model->hparams.n_layer; ++il) {
@@ -2982,7 +3017,15 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if (ggml_is_quantized(params.type_v) && params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+    bool has_quantized_v_cache = ggml_is_quantized(params.type_v);
+    if (model->hparams.clr_has_kv_types) {
+        for (uint32_t il = 0; il < model->hparams.n_layer; ++il) {
+            const ggml_type layer_type_v = model->hparams.clr_kv_v_type[il] != 0 ? (ggml_type) model->hparams.clr_kv_v_type[il] : params.type_v;
+            has_quantized_v_cache = has_quantized_v_cache || ggml_is_quantized(layer_type_v);
+        }
+    }
+
+    if (has_quantized_v_cache && params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED) {
         LLAMA_LOG_ERROR("%s: V cache quantization requires flash_attn\n", __func__);
         return nullptr;
     }

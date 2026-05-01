@@ -19,14 +19,154 @@
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+
+static std::string llama_clr_trim(const std::string & s) {
+    size_t first = 0;
+    while (first < s.size() && std::isspace(static_cast<unsigned char>(s[first]))) {
+        first++;
+    }
+    size_t last = s.size();
+    while (last > first && std::isspace(static_cast<unsigned char>(s[last - 1]))) {
+        last--;
+    }
+    return s.substr(first, last - first);
+}
+
+static std::string llama_clr_lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+static int32_t llama_clr_kv_type_from_name(const std::string & value) {
+    const std::string s = llama_clr_lower(llama_clr_trim(value));
+    if (s.empty() || s == "0" || s == "none" || s == "global") {
+        return 0;
+    }
+
+    const ggml_type types[] = {
+        GGML_TYPE_F32,
+        GGML_TYPE_F16,
+        GGML_TYPE_BF16,
+        GGML_TYPE_Q8_0,
+        GGML_TYPE_Q4_0,
+        GGML_TYPE_Q4_1,
+        GGML_TYPE_IQ4_NL,
+        GGML_TYPE_CLR1,
+        GGML_TYPE_Q5_0,
+        GGML_TYPE_Q5_1,
+    };
+
+    for (const ggml_type type : types) {
+        if (s == ggml_type_name(type)) {
+            return static_cast<int32_t>(type);
+        }
+    }
+
+    if (s == "sign1" || s == "onebit" || s == "1bit" || s == "clr1_k") {
+        return static_cast<int32_t>(GGML_TYPE_CLR1);
+    }
+
+    throw std::runtime_error("unsupported CLR KV cache type '" + value + "'");
+}
+
+static std::vector<int32_t> llama_clr_parse_kv_type_list(const std::string & value) {
+    std::vector<int32_t> result;
+    std::stringstream ss(value);
+    std::string token;
+    while (std::getline(ss, token, ',')) {
+        result.push_back(llama_clr_kv_type_from_name(token));
+    }
+    return result;
+}
+
+static bool llama_clr_load_kv_type_sidecar(
+        const std::string & path,
+        uint32_t n_layer,
+        std::array<int32_t, LLAMA_MAX_LAYERS> & k_types,
+        std::array<int32_t, LLAMA_MAX_LAYERS> & v_types) {
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        return false;
+    }
+
+    int32_t default_k = 0;
+    int32_t default_v = 0;
+    std::vector<int32_t> layer_k;
+    std::vector<int32_t> layer_v;
+
+    std::string line;
+    while (std::getline(file, line)) {
+        const size_t comment = line.find('#');
+        if (comment != std::string::npos) {
+            line = line.substr(0, comment);
+        }
+        line = llama_clr_trim(line);
+        if (line.empty()) {
+            continue;
+        }
+
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            throw std::runtime_error("expected key=value line in " + path + ": " + line);
+        }
+
+        std::string key = llama_clr_lower(llama_clr_trim(line.substr(0, eq)));
+        std::replace(key.begin(), key.end(), '-', '_');
+        const std::string value = llama_clr_trim(line.substr(eq + 1));
+
+        if (key == "k" || key == "type_k" || key == "global_k") {
+            default_k = llama_clr_kv_type_from_name(value);
+        } else if (key == "v" || key == "type_v" || key == "global_v") {
+            default_v = llama_clr_kv_type_from_name(value);
+        } else if (key == "per_layer_k" || key == "per_layer_k_types" || key == "k_types") {
+            layer_k = llama_clr_parse_kv_type_list(value);
+        } else if (key == "per_layer_v" || key == "per_layer_v_types" || key == "v_types") {
+            layer_v = llama_clr_parse_kv_type_list(value);
+        }
+    }
+
+    if (!layer_k.empty() && layer_k.size() != n_layer) {
+        throw std::runtime_error("CLR KV sidecar K layer count does not match model layer count");
+    }
+    if (!layer_v.empty() && layer_v.size() != n_layer) {
+        throw std::runtime_error("CLR KV sidecar V layer count does not match model layer count");
+    }
+
+    int n_k = 0;
+    int n_v = 0;
+    for (uint32_t il = 0; il < n_layer; il++) {
+        const int32_t kt = !layer_k.empty() ? layer_k[il] : default_k;
+        const int32_t vt = !layer_v.empty() ? layer_v[il] : default_v;
+        if (kt != 0) {
+            k_types[il] = kt;
+            n_k++;
+        }
+        if (vt != 0) {
+            v_types[il] = vt;
+            n_v++;
+        }
+    }
+
+    if (n_k == 0 && n_v == 0) {
+        throw std::runtime_error("CLR KV sidecar did not specify any K or V cache types");
+    }
+
+    LLAMA_LOG_INFO("%s: CLR: loaded KV type sidecar %s (K: %d layers, V: %d layers)\n",
+            __func__, path.c_str(), n_k, n_v);
+    return true;
+}
 
 const char * llm_type_name(llm_type type) {
     switch (type) {
@@ -2883,6 +3023,19 @@ void llama_model::load_hparams(llama_model_loader & ml) {
             if (hparams.clr_kv_v_type[il] != 0) n_custom++;
         }
         LLAMA_LOG_INFO("%s: CLR: per-layer V cache types for %d layers\n", __func__, n_custom);
+    }
+    if (params.clr_kv_enabled && !hparams.clr_has_kv_types && !clr_model_path.empty()) {
+        const std::string sidecar_path = clr_model_path + ".clr-kv-types";
+        try {
+            hparams.clr_has_kv_types = llama_clr_load_kv_type_sidecar(
+                    sidecar_path, hparams.n_layer, hparams.clr_kv_k_type, hparams.clr_kv_v_type);
+        } catch (const std::exception & e) {
+            throw std::runtime_error("error loading CLR KV sidecar '" + sidecar_path + "': " + e.what());
+        }
+        if (!hparams.clr_has_kv_types) {
+            LLAMA_LOG_INFO("%s: CLR: --clr-kv requested but no KV type sidecar found at %s\n",
+                    __func__, sidecar_path.c_str());
+        }
     }
 
     // CLR Random Rotation (RR) for KV cache compression
@@ -9394,6 +9547,7 @@ llama_model_params llama_model_default_params() {
         /*.use_extra_bufts             =*/ true,
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
+        /*.clr_kv_enabled              =*/ false,
     };
 
     return result;

@@ -430,6 +430,14 @@ typedef struct {
 } block_iq4_nl;
 static_assert(sizeof(block_iq4_nl) == sizeof(ggml_half) + QK4_NL/2, "wrong iq4_nl block size/padding");
 
+// CLR spectral sign cache: one scale plus 256 packed signs.
+#define QK_CLR1 256
+typedef struct {
+    ggml_half d;
+    uint32_t qs[QK_CLR1/32];
+} block_clr1;
+static_assert(sizeof(block_clr1) == sizeof(uint32_t) + QK_CLR1/8, "wrong clr1 block size/padding");
+
 typedef struct {
     ggml_half d;
     uint16_t scales_h;

@@ -12,6 +12,25 @@
 #include <algorithm>
 #include <limits>
 #include <cmath>
+#include <cstdlib>
+
+static int ggml_metal_flash_attn_ext_vec_nwg_override(void) {
+    const char * env = getenv("GGML_METAL_FA_VEC_NWG");
+    if (!env || !env[0]) {
+        return 0;
+    }
+
+    const int value = atoi(env);
+    if (value <= 0) {
+        return 0;
+    }
+
+    if (value == 1 || value == 2 || value == 4 || value == 8 || value == 16 || value == 32) {
+        return value;
+    }
+
+    return std::clamp(value, 1, 32);
+}
 
 static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
     if (!t) {
@@ -2791,7 +2810,11 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
     // note: always reserve the temp buffer to avoid graph reallocations
     //if (ggml_metal_op_flash_attn_ext_use_vec(op)) {
     if (true) {
-        const int64_t nwg = 32;
+        const int nwg_env = ggml_metal_flash_attn_ext_vec_nwg_override();
+        const int64_t nwg = nwg_env > 0 ? nwg_env : 32;
+        if (nwg == 1) {
+            return res;
+        }
         const int64_t ne01_max = std::min(ne01, 32);
 
         // temp buffer for writing the results from each workgroup
@@ -2825,7 +2848,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     GGML_ASSERT(ne00 % 4 == 0);
 
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
-    GGML_ASSERT(op->src[1]->type == op->src[2]->type);
+    GGML_ASSERT(op->src[1]->type == op->src[2]->type ||
+            (op->src[1]->type == GGML_TYPE_CLR1 &&
+                (op->src[2]->type == GGML_TYPE_IQ4_NL || op->src[2]->type == GGML_TYPE_F16)));
 
     //GGML_ASSERT(ggml_are_same_shape (src1, src2));
     GGML_ASSERT(ne11 == ne21);
@@ -3128,6 +3153,12 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             while (2*nwg*nsg*ncpsg < ne11 && nsg < 4) {
                 nsg *= 2;
             }
+        }
+
+        const int nwg_override = ggml_metal_flash_attn_ext_vec_nwg_override();
+        if (nwg_override > 0) {
+            nwg = nwg_override;
+            nsg = 1;
         }
 
         ggml_metal_kargs_flash_attn_ext_vec args = {

@@ -42,8 +42,13 @@ typedef matrix<bfloat, 4, 4> bfloat4x4;
 typedef matrix<bfloat, 2, 4> bfloat2x4;
 #endif
 
+// CLR: Lloyd-Max 4-bit signal codebook for the Gemma4 26B CLR artifact.
+// Source sidecar: model-clr-q4_k_m.gguf.codebook.256.sig.4.bin
 constexpr constant static float kvalues_iq4nl_f[16] = {
-    -127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f, 1.f, 13.f, 25.f, 38.f, 53.f, 69.f, 89.f, 113.f
+    -0.7385196090f, -0.6012325883f, -0.4762405455f, -0.3511394262f,
+    -0.2399776280f, -0.1495748460f, -0.0802112669f, -0.0258018188f,
+     0.0242386796f,  0.0798378587f,  0.1532348394f,  0.2460650206f,
+     0.3551592529f,  0.4722735882f,  0.5951974988f,  0.7250102758f
 };
 
 constexpr constant static float kvalues_mxfp4_f[16] = {
@@ -149,6 +154,34 @@ void dequantize_q4_0_t4(device const block_q4_0 * xb, short il, thread type4 & r
     for (int i = 0; i < 2; i++) {
         reg[2*i + 0] = d1 * (qs[2*(il%4) + i] & mask0) + md;
         reg[2*i + 1] = d2 * (qs[2*(il%4) + i] & mask1) + md;
+    }
+}
+
+void dequantize_q4_0(device const block_q4_0 * xb, short il, thread half4x4 & reg) {
+    device const uint16_t * qs = ((device const uint16_t *)xb + 1);
+    const half d1 = il ? (xb->d / 16.h) : xb->d;
+    const half d2 = d1 / 256.h;
+    const half md = -8.h * xb->d;
+    const ushort mask0 = il ? 0x00F0 : 0x000F;
+    const ushort mask1 = mask0 << 8;
+
+    for (int i = 0; i < 8; i++) {
+        reg[i/2][2*(i%2) + 0] = d1 * half(qs[i] & mask0) + md;
+        reg[i/2][2*(i%2) + 1] = d2 * half(qs[i] & mask1) + md;
+    }
+}
+
+void dequantize_q4_0_t4(device const block_q4_0 * xb, short il, thread half4 & reg) {
+    device const uint16_t * qs = ((device const uint16_t *)xb + 1);
+    const half d1 = (il/4) ? (xb->d / 16.h) : xb->d;
+    const half d2 = d1 / 256.h;
+    const half md = -8.h * xb->d;
+    const ushort mask0 = (il/4) ? 0x00F0 : 0x000F;
+    const ushort mask1 = mask0 << 8;
+
+    for (int i = 0; i < 2; i++) {
+        reg[2*i + 0] = d1 * half(qs[2*(il%4) + i] & mask0) + md;
+        reg[2*i + 1] = d2 * half(qs[2*(il%4) + i] & mask1) + md;
     }
 }
 
@@ -343,6 +376,24 @@ void quantize_iq4_nl(device const float * src, device block_iq4_nl & dst) {
     }
 
     dst.d = sumq2 > 0 ? sumqx/sumq2 : d;
+}
+
+void quantize_clr1(device const float * src, device block_clr1 & dst) {
+#pragma METAL fp math_mode(safe)
+    float sum_abs = 0.0f;
+    for (int j = 0; j < QK_CLR1; ++j) {
+        sum_abs += fabs(src[j]);
+    }
+
+    dst.d = sum_abs / QK_CLR1;
+
+    for (int j = 0; j < QK_CLR1/32; ++j) {
+        uint32_t qs = 0;
+        for (int b = 0; b < 32; ++b) {
+            qs |= (src[32*j + b] >= 0.0f ? 1u : 0u) << b;
+        }
+        dst.qs[j] = qs;
+    }
 }
 
 template <typename type4x4>
@@ -876,6 +927,31 @@ void dequantize_iq4_nl_t4(device const block_iq4_nl * xb, short il, thread type4
     reg[1] = d * kvalues_iq4nl_f[q8[1]];
     reg[2] = d * kvalues_iq4nl_f[q8[2]];
     reg[3] = d * kvalues_iq4nl_f[q8[3]];
+}
+
+template <typename type4x4>
+void dequantize_clr1(device const block_clr1 * xb, short il, thread type4x4 & reg) {
+    const float d = xb->d;
+    const int base = 16*il;
+
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            const int bit = base + 4*i + j;
+            reg[i][j] = (xb->qs[bit >> 5] & (1u << (bit & 31))) ? d : -d;
+        }
+    }
+}
+
+template <typename type4>
+void dequantize_clr1_t4(device const block_clr1 * xb, short il, thread type4 & reg) {
+    const half d = xb->d;
+    const uint bits = (xb->qs[il >> 3] >> (4*(il & 7))) & 0x0fu;
+
+    reg = type4(
+        (bits & 0x1u) ?  d : -d,
+        (bits & 0x2u) ?  d : -d,
+        (bits & 0x4u) ?  d : -d,
+        (bits & 0x8u) ?  d : -d);
 }
 
 template <typename type4x4>
@@ -6338,6 +6414,26 @@ template [[host_name("kernel_flash_attn_ext_q4_0_dk320_dv256")]] kernel flash_at
 template [[host_name("kernel_flash_attn_ext_q4_0_dk512_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q4_0, 2, dequantize_q4_0, block_q4_0, 2, dequantize_q4_0, 512, 512>;
 template [[host_name("kernel_flash_attn_ext_q4_0_dk576_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q4_0, 2, dequantize_q4_0, block_q4_0, 2, dequantize_q4_0, 576, 512>;
 
+template [[host_name("kernel_flash_attn_ext_iq4_nl_dk32_dv32"  )]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_iq4_nl, 2, dequantize_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl, 32,  32>;
+template [[host_name("kernel_flash_attn_ext_iq4_nl_dk40_dv40"  )]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_iq4_nl, 2, dequantize_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl, 40,  40>;
+template [[host_name("kernel_flash_attn_ext_iq4_nl_dk48_dv48"  )]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_iq4_nl, 2, dequantize_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl, 48,  48>;
+template [[host_name("kernel_flash_attn_ext_iq4_nl_dk64_dv64"  )]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_iq4_nl, 2, dequantize_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl, 64,  64>;
+template [[host_name("kernel_flash_attn_ext_iq4_nl_dk72_dv72"  )]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_iq4_nl, 2, dequantize_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl, 72,  72>;
+template [[host_name("kernel_flash_attn_ext_iq4_nl_dk80_dv80"  )]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_iq4_nl, 2, dequantize_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl, 80,  80>;
+template [[host_name("kernel_flash_attn_ext_iq4_nl_dk96_dv96"  )]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_iq4_nl, 2, dequantize_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl, 96,  96>;
+template [[host_name("kernel_flash_attn_ext_iq4_nl_dk112_dv112")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_iq4_nl, 2, dequantize_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl, 112, 112>;
+template [[host_name("kernel_flash_attn_ext_iq4_nl_dk128_dv128")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_iq4_nl, 2, dequantize_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl, 128, 128>;
+template [[host_name("kernel_flash_attn_ext_iq4_nl_dk192_dv192")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_iq4_nl, 2, dequantize_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl, 192, 192>;
+template [[host_name("kernel_flash_attn_ext_iq4_nl_dk192_dv128")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_iq4_nl, 2, dequantize_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl, 192, 128>;
+template [[host_name("kernel_flash_attn_ext_iq4_nl_dk256_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_iq4_nl, 2, dequantize_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl, 256, 256>;
+template [[host_name("kernel_flash_attn_ext_clr1_iq4_nl_dk256_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_clr1, 16, dequantize_clr1, block_iq4_nl, 2, dequantize_iq4_nl, 256, 256>;
+template [[host_name("kernel_flash_attn_ext_clr1_f16_dk256_dv256")]]    kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_clr1, 16, dequantize_clr1, half4x4,     1, dequantize_f16,    256, 256>;
+template [[host_name("kernel_flash_attn_ext_iq4_nl_dk320_dv256")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_iq4_nl, 2, dequantize_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl, 320, 256>;
+template [[host_name("kernel_flash_attn_ext_iq4_nl_dk512_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_iq4_nl, 2, dequantize_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl, 512, 512>;
+template [[host_name("kernel_flash_attn_ext_clr1_iq4_nl_dk512_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_clr1, 16, dequantize_clr1, block_iq4_nl, 2, dequantize_iq4_nl, 512, 512>;
+template [[host_name("kernel_flash_attn_ext_clr1_f16_dk512_dv512")]]    kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_clr1, 16, dequantize_clr1, half4x4,     1, dequantize_f16,    512, 512>;
+template [[host_name("kernel_flash_attn_ext_iq4_nl_dk576_dv512")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_iq4_nl, 2, dequantize_iq4_nl, block_iq4_nl, 2, dequantize_iq4_nl, 576, 512>;
+
 template [[host_name("kernel_flash_attn_ext_q4_1_dk32_dv32"  )]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q4_1, 2, dequantize_q4_1, block_q4_1, 2, dequantize_q4_1, 32,  32>;
 template [[host_name("kernel_flash_attn_ext_q4_1_dk40_dv40"  )]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q4_1, 2, dequantize_q4_1, block_q4_1, 2, dequantize_q4_1, 40,  40>;
 template [[host_name("kernel_flash_attn_ext_q4_1_dk48_dv48"  )]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q4_1, 2, dequantize_q4_1, block_q4_1, 2, dequantize_q4_1, 48,  48>;
@@ -6899,6 +6995,7 @@ template [[host_name("kernel_flash_attn_ext_vec_f16_dk32_dv32")]]    kernel flas
 template [[host_name("kernel_flash_attn_ext_vec_bf16_dk32_dv32")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     bfloat4,    1, dequantize_bf16_t4, bfloat4,     1, dequantize_bf16_t4, 32, 32, 4>;
 #endif
 template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk32_dv32")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 32, 32, 4>;
+template [[host_name("kernel_flash_attn_ext_vec_iq4_nl_dk32_dv32")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, block_iq4_nl, 8, dequantize_iq4_nl_t4, block_iq4_nl, 8, dequantize_iq4_nl_t4, 32, 32, 4>;
 template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk32_dv32")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 32, 32, 4>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk32_dv32")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 32, 32, 4>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk32_dv32")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 32, 32, 4>;
@@ -6910,6 +7007,7 @@ template [[host_name("kernel_flash_attn_ext_vec_f16_dk64_dv64")]]    kernel flas
 template [[host_name("kernel_flash_attn_ext_vec_bf16_dk64_dv64")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     bfloat4,    1, dequantize_bf16_t4, bfloat4,     1, dequantize_bf16_t4, 64, 64, 2>;
 #endif
 template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk64_dv64")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 64, 64, 2>;
+template [[host_name("kernel_flash_attn_ext_vec_iq4_nl_dk64_dv64")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, block_iq4_nl, 8, dequantize_iq4_nl_t4, block_iq4_nl, 8, dequantize_iq4_nl_t4, 64, 64, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk64_dv64")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 64, 64, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk64_dv64")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 64, 64, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk64_dv64")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 64, 64, 2>;
@@ -6921,6 +7019,7 @@ template [[host_name("kernel_flash_attn_ext_vec_f16_dk96_dv96")]]    kernel flas
 template [[host_name("kernel_flash_attn_ext_vec_bf16_dk96_dv96")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     bfloat4,    1, dequantize_bf16_t4, bfloat4,     1, dequantize_bf16_t4, 96, 96, 4>;
 #endif
 template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk96_dv96")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 96, 96, 4>;
+template [[host_name("kernel_flash_attn_ext_vec_iq4_nl_dk96_dv96")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, block_iq4_nl, 8, dequantize_iq4_nl_t4, block_iq4_nl, 8, dequantize_iq4_nl_t4, 96, 96, 4>;
 template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk96_dv96")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 96, 96, 4>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk96_dv96")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 96, 96, 4>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk96_dv96")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 96, 96, 4>;
@@ -6932,6 +7031,7 @@ template [[host_name("kernel_flash_attn_ext_vec_f16_dk128_dv128")]]  kernel flas
 template [[host_name("kernel_flash_attn_ext_vec_bf16_dk128_dv128")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     bfloat4,    1, dequantize_bf16_t4, bfloat4,     1, dequantize_bf16_t4, 128, 128, 1>;
 #endif
 template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk128_dv128")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 128, 128, 1>;
+template [[host_name("kernel_flash_attn_ext_vec_iq4_nl_dk128_dv128")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, block_iq4_nl, 8, dequantize_iq4_nl_t4, block_iq4_nl, 8, dequantize_iq4_nl_t4, 128, 128, 1>;
 template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk128_dv128")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 128, 128, 1>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk128_dv128")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 128, 128, 1>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk128_dv128")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 128, 128, 1>;
@@ -6943,6 +7043,7 @@ template [[host_name("kernel_flash_attn_ext_vec_f16_dk192_dv192")]]  kernel flas
 template [[host_name("kernel_flash_attn_ext_vec_bf16_dk192_dv192")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     bfloat4,    1, dequantize_bf16_t4, bfloat4,     1, dequantize_bf16_t4, 192, 192, 2>;
 #endif
 template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk192_dv192")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 192, 192, 2>;
+template [[host_name("kernel_flash_attn_ext_vec_iq4_nl_dk192_dv192")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, block_iq4_nl, 8, dequantize_iq4_nl_t4, block_iq4_nl, 8, dequantize_iq4_nl_t4, 192, 192, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk192_dv192")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 192, 192, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk192_dv192")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 192, 192, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk192_dv192")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 192, 192, 2>;
@@ -6954,6 +7055,7 @@ template [[host_name("kernel_flash_attn_ext_vec_f16_dk192_dv128")]]  kernel flas
 template [[host_name("kernel_flash_attn_ext_vec_bf16_dk192_dv128")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     bfloat4,    1, dequantize_bf16_t4, bfloat4,     1, dequantize_bf16_t4, 192, 128, 2>;
 #endif
 template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk192_dv128")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 192, 128, 2>;
+template [[host_name("kernel_flash_attn_ext_vec_iq4_nl_dk192_dv128")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, block_iq4_nl, 8, dequantize_iq4_nl_t4, block_iq4_nl, 8, dequantize_iq4_nl_t4, 192, 128, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk192_dv128")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 192, 128, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk192_dv128")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 192, 128, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk192_dv128")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 192, 128, 2>;
@@ -6969,6 +7071,9 @@ template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk256_dv256")]] kernel flas
 template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk256_dv256")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 256, 256, 1>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk256_dv256")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 256, 256, 1>;
 template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk256_dv256")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 256, 256, 1>;
+template [[host_name("kernel_flash_attn_ext_vec_iq4_nl_dk256_dv256")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, block_iq4_nl, 8, dequantize_iq4_nl_t4, block_iq4_nl, 8, dequantize_iq4_nl_t4, 256, 256, 1>;
+template [[host_name("kernel_flash_attn_ext_vec_clr1_iq4_nl_dk256_dv256")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, block_clr1, 64, dequantize_clr1_t4, block_iq4_nl, 8, dequantize_iq4_nl_t4, 256, 256, 1>;
+template [[host_name("kernel_flash_attn_ext_vec_clr1_f16_dk256_dv256")]]    kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, block_clr1, 64, dequantize_clr1_t4, half4,      1, dequantize_f16_t4,    256, 256, 1>;
 
 template [[host_name("kernel_flash_attn_ext_vec_f32_dk320_dv256")]]  kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES_F32, float4,     1, dequantize_f32_t4,  float4,      1, dequantize_f32_t4,  320, 256, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_f16_dk320_dv256")]]  kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     half4,      1, dequantize_f16_t4,  half4,       1, dequantize_f16_t4,  320, 256, 2>;
@@ -6976,6 +7081,7 @@ template [[host_name("kernel_flash_attn_ext_vec_f16_dk320_dv256")]]  kernel flas
 template [[host_name("kernel_flash_attn_ext_vec_bf16_dk320_dv256")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     bfloat4,    1, dequantize_bf16_t4, bfloat4,     1, dequantize_bf16_t4, 320, 256, 2>;
 #endif
 template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk320_dv256")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 320, 256, 2>;
+template [[host_name("kernel_flash_attn_ext_vec_iq4_nl_dk320_dv256")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, block_iq4_nl, 8, dequantize_iq4_nl_t4, block_iq4_nl, 8, dequantize_iq4_nl_t4, 320, 256, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk320_dv256")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 320, 256, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk320_dv256")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 320, 256, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk320_dv256")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 320, 256, 2>;
@@ -6987,6 +7093,9 @@ template [[host_name("kernel_flash_attn_ext_vec_f16_dk512_dv512")]]  kernel flas
 template [[host_name("kernel_flash_attn_ext_vec_bf16_dk512_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     bfloat4,    1, dequantize_bf16_t4, bfloat4,     1, dequantize_bf16_t4, 512, 512, 1>;
 #endif
 template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk512_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 512, 512, 1>;
+template [[host_name("kernel_flash_attn_ext_vec_iq4_nl_dk512_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, block_iq4_nl, 8, dequantize_iq4_nl_t4, block_iq4_nl, 8, dequantize_iq4_nl_t4, 512, 512, 1>;
+template [[host_name("kernel_flash_attn_ext_vec_clr1_iq4_nl_dk512_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, block_clr1, 64, dequantize_clr1_t4, block_iq4_nl, 8, dequantize_iq4_nl_t4, 512, 512, 1>;
+template [[host_name("kernel_flash_attn_ext_vec_clr1_f16_dk512_dv512")]]    kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, block_clr1, 64, dequantize_clr1_t4, half4,      1, dequantize_f16_t4,    512, 512, 1>;
 template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk512_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 512, 512, 1>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk512_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 512, 512, 1>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk512_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 512, 512, 1>;
@@ -6998,6 +7107,7 @@ template [[host_name("kernel_flash_attn_ext_vec_f16_dk576_dv512")]]  kernel flas
 template [[host_name("kernel_flash_attn_ext_vec_bf16_dk576_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     bfloat4,    1, dequantize_bf16_t4, bfloat4,     1, dequantize_bf16_t4, 576, 512, 2>;
 #endif
 template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk576_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 576, 512, 2>;
+template [[host_name("kernel_flash_attn_ext_vec_iq4_nl_dk576_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, block_iq4_nl, 8, dequantize_iq4_nl_t4, block_iq4_nl, 8, dequantize_iq4_nl_t4, 576, 512, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk576_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 576, 512, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk576_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 576, 512, 2>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk576_dv512")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 576, 512, 2>;
@@ -7025,8 +7135,8 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 
     device const float  * ss    = (device const float  *) htmp + (uint64_t)args.nrows*DV*NWG;
 
-    float S = ss[rid*(2*NWG) + 2*iwg + 0];
-    float M = ss[rid*(2*NWG) + 2*iwg + 1];
+    float S = iwg < NWG ? ss[rid*(2*NWG) + 2*iwg + 0] : 0.0f;
+    float M = iwg < NWG ? ss[rid*(2*NWG) + 2*iwg + 1] : -FLT_MAX/2;
 
     const float m  = simd_max(M);
     const float ms = exp(M - m);
@@ -7040,7 +7150,8 @@ kernel void kernel_flash_attn_ext_vec_reduce(
     device       float4 * dst4  = (device       float4 *) dst  + rid*DV4;
 
     for (short i = sgitg; i < DV4; i += NWG) {
-        const float4 v = simd_sum(htmp4[i*NWG + iwg]*ms);
+        const float4 part = iwg < NWG ? htmp4[i*NWG + iwg]*ms : (float4) 0.0f;
+        const float4 v = simd_sum(part);
 
         if (iwg == 0) {
             dst4[i] = v*S;
@@ -9327,6 +9438,37 @@ kernel void kernel_set_rows_q32(
     }
 }
 
+template<typename TI>
+kernel void kernel_set_rows_clr1(
+        constant ggml_metal_kargs_set_rows & args,
+        device const  void * src0,
+        device const  void * src1,
+        device       float * dst,
+        uint3                tgpig[[threadgroup_position_in_grid]],
+        uint                 tiitg[[thread_index_in_threadgroup]],
+        uint3                tptg [[threads_per_threadgroup]]) {
+    const int32_t i03 = tgpig.z;
+    const int32_t i02 = tgpig.y;
+
+    const int32_t i12 = i03%args.ne12;
+    const int32_t i11 = i02%args.ne11;
+
+    const int32_t i01 = tgpig.x*tptg.y + tiitg/tptg.x;
+    if (i01 >= args.ne01) {
+        return;
+    }
+
+    const int32_t i10 = i01;
+    const TI      i1  = ((const device TI *) ((const device char *) src1 + i10*args.nb10 + i11*args.nb11 + i12*args.nb12))[0];
+
+          device block_clr1 * dst_row = (      device block_clr1 *) ((      device char *) dst  +  i1*args.nb1  + i02*args.nb2  + i03*args.nb3);
+    const device float      * src_row = (const device float      *) ((const device char *) src0 + i01*args.nb01 + i02*args.nb02 + i03*args.nb03);
+
+    for (int ind = tiitg%tptg.x; ind < args.nk0; ind += tptg.x) {
+        quantize_clr1(src_row + QK_CLR1*ind, dst_row[ind]);
+    }
+}
+
 template<typename T, typename TI>
 kernel void kernel_set_rows_f(
         constant ggml_metal_kargs_set_rows & args,
@@ -10097,6 +10239,7 @@ template [[host_name("kernel_get_rows_iq2_s")]]   kernel get_rows_q_t kernel_get
 template [[host_name("kernel_get_rows_iq1_s")]]   kernel get_rows_q_t kernel_get_rows_q<block_iq1_s,   QK_NL, dequantize_iq1_s>;
 template [[host_name("kernel_get_rows_iq1_m")]]   kernel get_rows_q_t kernel_get_rows_q<block_iq1_m,   QK_NL, dequantize_iq1_m>;
 template [[host_name("kernel_get_rows_iq4_nl")]]  kernel get_rows_q_t kernel_get_rows_q<block_iq4_nl,  2,     dequantize_iq4_nl>;
+template [[host_name("kernel_get_rows_clr1")]]    kernel get_rows_q_t kernel_get_rows_q<block_clr1,    16,    dequantize_clr1>;
 template [[host_name("kernel_get_rows_iq4_xs")]]  kernel get_rows_q_t kernel_get_rows_q<block_iq4_xs,  QK_NL, dequantize_iq4_xs>;
 
 //
@@ -10115,6 +10258,7 @@ template [[host_name("kernel_set_rows_bf16_i32")]] kernel set_rows_f_t kernel_se
 #endif
 
 typedef decltype(kernel_set_rows_q32<int64_t, block_q8_0, quantize_q8_0>) set_rows_q32_t;
+typedef decltype(kernel_set_rows_clr1<int64_t>) set_rows_clr1_t;
 
 template [[host_name("kernel_set_rows_q8_0_i64")]]   kernel set_rows_q32_t kernel_set_rows_q32<int64_t, block_q8_0,   quantize_q8_0>;
 template [[host_name("kernel_set_rows_q8_0_i32")]]   kernel set_rows_q32_t kernel_set_rows_q32<int32_t, block_q8_0,   quantize_q8_0>;
@@ -10128,6 +10272,8 @@ template [[host_name("kernel_set_rows_q5_1_i64")]]   kernel set_rows_q32_t kerne
 template [[host_name("kernel_set_rows_q5_1_i32")]]   kernel set_rows_q32_t kernel_set_rows_q32<int32_t, block_q5_1,   quantize_q5_1>;
 template [[host_name("kernel_set_rows_iq4_nl_i64")]] kernel set_rows_q32_t kernel_set_rows_q32<int64_t, block_iq4_nl, quantize_iq4_nl>;
 template [[host_name("kernel_set_rows_iq4_nl_i32")]] kernel set_rows_q32_t kernel_set_rows_q32<int32_t, block_iq4_nl, quantize_iq4_nl>;
+template [[host_name("kernel_set_rows_clr1_i64")]]    kernel set_rows_clr1_t kernel_set_rows_clr1<int64_t>;
+template [[host_name("kernel_set_rows_clr1_i32")]]    kernel set_rows_clr1_t kernel_set_rows_clr1<int32_t>;
 
 //
 // matrix-matrix multiplication

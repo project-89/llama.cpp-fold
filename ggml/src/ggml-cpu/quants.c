@@ -1227,6 +1227,47 @@ void quantize_row_iq4_nl(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, 
     quantize_row_iq4_nl_ref(x, y, k);
 }
 
+void quantize_row_clr1(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_CLR1 == 0);
+    quantize_row_clr1_ref(x, y, k);
+}
+
+void ggml_vec_dot_clr1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_CLR1 == 0);
+    static_assert(QK_CLR1 % QK8_0 == 0, "QK_CLR1 must be divisible by QK8_0");
+
+    const block_clr1 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+
+    const int nb = n / QK_CLR1;
+    const int q8_per_clr = QK_CLR1 / QK8_0;
+
+    float sumf = 0.0f;
+    for (int ib = 0; ib < nb; ++ib) {
+        const float dx = GGML_CPU_FP16_TO_FP32(x[ib].d);
+        for (int iq8 = 0; iq8 < q8_per_clr; ++iq8) {
+            const block_q8_0 * yy = &y[ib*q8_per_clr + iq8];
+            const float d = dx * GGML_CPU_FP16_TO_FP32(yy->d);
+
+            int sumi = 0;
+            for (int j = 0; j < QK8_0; ++j) {
+                const int bit = iq8*QK8_0 + j;
+                const int sign = (x[ib].qs[bit >> 5] & (1u << (bit & 31))) ? 1 : -1;
+                sumi += sign * yy->qs[j];
+            }
+
+            sumf += d * sumi;
+        }
+    }
+
+    *s = sumf;
+}
+
 void quantize_row_iq4_xs(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     quantize_iq4_xs(x, y, 1, k, NULL);

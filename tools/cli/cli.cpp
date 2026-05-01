@@ -10,10 +10,15 @@
 #include <array>
 #include <atomic>
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <thread>
 #include <signal.h>
+
+#if defined(__APPLE__) && defined(__MACH__)
+#include <pthread.h>
+#endif
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -397,9 +402,26 @@ int main(int argc, char ** argv) {
     console::spinner::stop();
     console::log("\n");
 
+#if defined(__APPLE__) && defined(__MACH__)
+    pthread_t inference_thread;
+    pthread_attr_t inference_thread_attr;
+    pthread_attr_init(&inference_thread_attr);
+    pthread_attr_setstacksize(&inference_thread_attr, 32 * 1024 * 1024);
+    auto inference_thread_entry = +[](void * opaque) -> void * {
+        static_cast<cli_context *>(opaque)->ctx_server.start_loop();
+        return nullptr;
+    };
+    int pthread_rc = pthread_create(&inference_thread, &inference_thread_attr, inference_thread_entry, &ctx_cli);
+    pthread_attr_destroy(&inference_thread_attr);
+    if (pthread_rc != 0) {
+        console::error("failed to create inference thread: %s\n", std::strerror(pthread_rc));
+        return 1;
+    }
+#else
     std::thread inference_thread([&ctx_cli]() {
         ctx_cli.ctx_server.start_loop();
     });
+#endif
 
     auto inf = ctx_cli.ctx_server.get_meta();
     std::string modalities = "text";
@@ -642,7 +664,11 @@ int main(int argc, char ** argv) {
 
     console::log("\nExiting...\n");
     ctx_cli.ctx_server.terminate();
+#if defined(__APPLE__) && defined(__MACH__)
+    pthread_join(inference_thread, nullptr);
+#else
     inference_thread.join();
+#endif
 
     // bump the log level to display timings
     common_log_set_verbosity_thold(LOG_LEVEL_INFO);

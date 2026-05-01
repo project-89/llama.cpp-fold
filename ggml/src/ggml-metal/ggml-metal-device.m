@@ -1156,7 +1156,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[0]->ne[0] != 576) {
                 return false;
             }
-            if (op->src[1]->type != op->src[2]->type) {
+            if (op->src[1]->type != op->src[2]->type &&
+                    !(op->src[1]->type == GGML_TYPE_CLR1 &&
+                        (op->src[2]->type == GGML_TYPE_IQ4_NL || op->src[2]->type == GGML_TYPE_F16))) {
                 return false;
             }
             return has_simdgroup_mm; // TODO: over-restricted for vec-kernels
@@ -1195,6 +1197,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                            case GGML_TYPE_Q5_0:
                            case GGML_TYPE_Q5_1:
                            case GGML_TYPE_IQ4_NL:
+                           case GGML_TYPE_CLR1:
                            case GGML_TYPE_I32:
                                 return true;
                            default:
@@ -1252,6 +1255,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_CLR1:
                         return true;
                     default:
                         return false;
