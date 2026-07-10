@@ -804,6 +804,7 @@ void llm_graph_result::reset() {
     t_logits      = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
+    t_fold_kv.clear();
     t_sampled.clear();
     t_sampled_probs.clear();
     t_sampled_logits.clear();

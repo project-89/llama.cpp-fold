@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include "../llama-impl.h"  // CLR fold-KV: LLAMA_LOG_INFO
+
 #include <algorithm>  // for std::max in CLR draft-mode expert reduction
 
 llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const llm_graph_params & params) :
@@ -20,6 +22,14 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
 
     // TODO: is causal == true correct? might need some changes
     auto * inp_attn = build_attn_inp_kv_iswa();
+
+    // CLR fold-KV: the RR rotation inputs (inp_attn->self_k_rot / self_v_rot /
+    // self_v_rot_inv) are per-CACHE, not per-layer: they are built from the
+    // iswa BASE child (llama-graph.cpp build_attn_inp_kv_iswa) and, when
+    // non-null (hparams.clr_rr_enabled), applied to q/k/v of EVERY layer that
+    // goes through this build_attn. The fold cache logs the runtime verdict
+    // at construction (llama-kv-cache-fold.cpp) — LLAMA_LOG from inside this
+    // graph builder does not reach the log callback in this fork.
 
     // inp_per_layer shape: [n_embd_per_layer, n_tokens, n_layer]
     ggml_tensor * inp_per_layer = nullptr;
@@ -99,6 +109,18 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
 
             cb(Kcur, "Kcur_normed", il);
             cb(Vcur, "Vcur_normed", il);
+
+            // CLR fold-KV (M1): capture content-frame (pre-RoPE, pre-RR) K/V
+            // for the full-attention layers. Marked as graph outputs so the
+            // allocator keeps them readable after exec; downloaded host-side
+            // in llama_context::decode and fed into the fold state.
+            if (cparams.fold_kv && !hparams.is_swa(il)) {
+                ggml_set_output(Kcur);
+                ggml_set_output(Vcur);
+                ggml_build_forward_expand(gf, Kcur);
+                ggml_build_forward_expand(gf, Vcur);
+                res->t_fold_kv.push_back({ (int32_t) il, Kcur, Vcur });
+            }
 
             Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, freq_factors, n_rot_l, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
                                  ext_factor, attn_factor, beta_fast, beta_slow);

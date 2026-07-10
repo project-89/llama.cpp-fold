@@ -29,10 +29,27 @@ llama_kv_cache_fold::llama_kv_cache_fold(
 
     LLAMA_LOG_INFO("%s: fold-KV base cache: exact_window = %u, rung = %s (M1: fold state maintained, read path stock)\n",
             __func__, fold_exact_window, fold_rung == 1 ? "c3l" : "floor");
+
+    // CLR RR runtime verdict (design doc §8 residual check): the RR aux
+    // inputs are per-cache — when clr_rr_enabled the base cache's rotation is
+    // applied to q/k/v of every layer routed through the iswa build_attn, so
+    // all 5 full-attention layers see the same RR. Stored base rows are then
+    // RR(rope(k)) / RR(v); the fold's content-frame capture sidesteps both.
+    LLAMA_LOG_INFO("%s: fold-KV: CLR RR on the base cache: %s (rr_seed = %u, n_embd_head_k = %u)\n",
+            __func__,
+            model.hparams.clr_rr_enabled ? "ENABLED — self_k_rot/self_v_rot/self_v_rot_inv non-null for all iswa layers" : "disabled — RR aux inputs null",
+            model.hparams.clr_rr_seed, model.hparams.n_embd_head_k());
 }
 
 bool llama_kv_cache_fold::get_can_shift() const {
     return false;
+}
+
+void llama_kv_cache_fold::clear(bool data) {
+    llama_kv_cache::clear(data);
+    fold_layers.clear();
+    fold_tokens_seen = 0;
+    fold_last_logged = 0;
 }
 
 void llama_kv_cache_fold::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {

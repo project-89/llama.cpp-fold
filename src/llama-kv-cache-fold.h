@@ -44,6 +44,9 @@ public:
     // K-shift would rope-shift future bin rows wrongly — permanently off
     bool get_can_shift() const override;
 
+    // cache wipe (warmup, chunk boundaries) also wipes the fold state
+    void clear(bool data) override;
+
     // fold v1 is single-sequence; position edits are unsupported
     void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) override;

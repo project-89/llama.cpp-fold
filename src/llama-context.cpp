@@ -5,6 +5,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache-iswa.h"
+#include "llama-kv-cache-fold.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-ext.h"
@@ -1754,6 +1756,36 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 case GGML_STATUS_ALLOC_FAILED: return -2;
                 case GGML_STATUS_FAILED:       return -3;
                 case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
+            }
+        }
+
+        // CLR fold-KV (M1): download the content-frame K/V captures for the
+        // full-attention layers and fold them host-side. The fold state is
+        // maintained but NOT consumed by the read path yet (that is M2), so
+        // outputs are unchanged.
+        if (!res->t_fold_kv.empty()) {
+            auto * kv_iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get());
+            auto * kv_fold = kv_iswa ? dynamic_cast<llama_kv_cache_fold *>(kv_iswa->get_base()) : nullptr;
+            if (kv_fold) {
+                std::vector<float> buf_k;
+                std::vector<float> buf_v;
+                for (const auto & cap : res->t_fold_kv) {
+                    GGML_ASSERT(cap.k->type == GGML_TYPE_F32 && ggml_is_contiguous(cap.k));
+                    GGML_ASSERT(cap.v->type == GGML_TYPE_F32 && ggml_is_contiguous(cap.v));
+
+                    const uint32_t head_dim  = (uint32_t) cap.k->ne[0];
+                    const uint32_t n_head_kv = (uint32_t) cap.k->ne[1];
+                    const uint32_t n_tok     = (uint32_t) cap.k->ne[2];
+                    GGML_ASSERT(n_tok == ubatch.n_tokens);
+
+                    buf_k.resize(ggml_nelements(cap.k));
+                    buf_v.resize(ggml_nelements(cap.v));
+                    ggml_backend_tensor_get(cap.k, buf_k.data(), 0, ggml_nbytes(cap.k));
+                    ggml_backend_tensor_get(cap.v, buf_v.data(), 0, ggml_nbytes(cap.v));
+
+                    kv_fold->fold_commit(cap.il, buf_k.data(), buf_v.data(), ubatch.pos, n_tok, n_head_kv, head_dim);
+                }
+                kv_fold->fold_debug_log();
             }
         }
 

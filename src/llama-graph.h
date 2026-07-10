@@ -672,6 +672,16 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
 
+    // CLR fold-KV: content-frame (pre-RoPE, pre-RR) K/V capture for the
+    // full-attention layers; downloaded host-side after graph exec and fed
+    // into llama_kv_cache_fold::fold_commit
+    struct fold_capture {
+        int32_t il;
+        ggml_tensor * k; // [head_dim, n_head_kv, n_tokens] f32
+        ggml_tensor * v; // [head_dim, n_head_kv, n_tokens] f32
+    };
+    std::vector<fold_capture> t_fold_kv;
+
     std::map<llama_seq_id, ggml_tensor*> t_sampled_logits;
     std::map<llama_seq_id, ggml_tensor*> t_candidates;
     std::map<llama_seq_id, ggml_tensor*> t_sampled;
