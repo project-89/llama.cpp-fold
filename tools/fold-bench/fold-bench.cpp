@@ -38,6 +38,7 @@ int main(int argc, char ** argv) {
     int n_tf      = 0;
     bool fold_kv = false;
     uint32_t fold_exact_window = 256;
+    int n_batch_cli = 0; // 0 = whole prompt in one llama_decode call (v1 harvest); >0 = streaming fold-as-you-go
 
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "-m") && i + 1 < argc) { model_path = argv[++i]; }
@@ -50,6 +51,7 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) { dump_path = argv[++i]; }
         else if (!strcmp(argv[i], "--fold-kv")) { fold_kv = true; }
         else if (!strcmp(argv[i], "--fold-exact-window") && i + 1 < argc) { fold_exact_window = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "-b") && i + 1 < argc) { n_batch_cli = atoi(argv[++i]); }
         else { fprintf(stderr, "unknown arg: %s\n", argv[i]); return 1; }
     }
     if (model_path.empty()) { fprintf(stderr, "usage: %s -m model.gguf [-n N] [-c CTX] [-f FILE --prefill N [--tf N --dump PATH]] [--fold-kv]\n", argv[0]); return 1; }
@@ -90,7 +92,8 @@ int main(int argc, char ** argv) {
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx    = n_ctx;
-    cparams.n_batch  = std::max(512, n_prompt); // whole prompt in ONE llama_decode call
+    cparams.n_batch  = n_batch_cli > 0 ? (uint32_t) n_batch_cli
+                                       : (uint32_t) std::max(512, n_prompt); // default: ONE llama_decode call
     cparams.n_ubatch = 512;
     cparams.n_seq_max = 1;
     cparams.fold_kv = fold_kv;
@@ -102,10 +105,14 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "fold-bench: prompt tokens = %d, decode = %d, tf = %d, n_ctx = %d, fold = %d (W = %u)\n",
             n_prompt, n_tf ? 0 : n_decode, n_tf, n_ctx, (int) fold_kv, fold_exact_window);
 
-    // prefill (one llama_decode call; fold arm compacts at its end)
+    // prefill: one llama_decode call by default; chunked (streaming fold-as-you-go) with -b
+    const int step = n_batch_cli > 0 ? n_batch_cli : n_prompt;
     auto tp0 = std::chrono::steady_clock::now();
-    llama_batch batch = llama_batch_get_one(toks.data(), n_prompt);
-    if (llama_decode(ctx, batch)) { fprintf(stderr, "prefill failed\n"); return 1; }
+    for (int off = 0; off < n_prompt; off += step) {
+        const int n = std::min(step, n_prompt - off);
+        llama_batch batch = llama_batch_get_one(toks.data() + off, n);
+        if (llama_decode(ctx, batch)) { fprintf(stderr, "prefill failed at offset %d\n", off); return 1; }
+    }
     auto tp1 = std::chrono::steady_clock::now();
     const double prefill_s = std::chrono::duration<double>(tp1 - tp0).count();
     printf("fold-bench: prefill %d tokens in %.3f s (%.1f t/s)\n", n_prompt, prefill_s, n_prompt/prefill_s);
