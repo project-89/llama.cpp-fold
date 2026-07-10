@@ -1913,6 +1913,16 @@ int llama_context::decode(const llama_batch & batch_inp) {
         n_outputs_prev += n_outputs;
     } while (mctx->next());
 
+    // CLR fold-KV (M3): a batch that ran in stock (prefill-harvest) mode is
+    // compacted here, before any subsequent decode call: the last-W rows move
+    // into the ring cells, the harvested bins are uploaded, everything else
+    // is cleared -> constant n_kv from here on. sync first (THE sync rule:
+    // never touch cache rows host-side while a graph may be in flight).
+    if (kv_fold && kv_fold->fold_needs_compact()) {
+        ggml_backend_sched_synchronize(sched.get());
+        kv_fold->fold_compact();
+    }
+
     // set to total number of outputs in the batch, for use in llama_get_logits_ith
     n_outputs = n_outputs_all;
 

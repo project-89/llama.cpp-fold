@@ -74,14 +74,39 @@ public:
     void fold_pre_ubatch(const llama_ubatch & ubatch);
 
     // true if this ubatch will evict ring tokens (the caller must then
-    // synchronize the backend before fold_pre_ubatch touches cache rows)
+    // synchronize the backend before fold_pre_ubatch touches cache rows).
+    // never true in stock (prefill-harvest) mode: eviction there is host-only
+    // (streaming LSM inside fold_commit) and nothing touches cache rows until
+    // the post-prefill compaction.
     bool fold_needs_pre_ubatch(const llama_ubatch & ubatch) const {
-        if (fold_layers.empty()) {
+        if (stock_mode || fold_layers.empty()) {
             return false;
         }
         const auto & st = fold_layers.begin()->second;
         return st.ring.size() + ubatch.n_tokens > fold_exact_window;
     }
+
+    //
+    // M3 — prefill harvest + compaction
+    //
+    // A ubatch larger than the exact window switches the cache into STOCK
+    // placement mode (cell = pos; the cache must be sized for the full
+    // prompt — transient O(T) cells, exact stock prefill). fold_commit still
+    // harvests the content-frame capture host-side (streaming LSM: ring +
+    // bins evolve exactly as in per-token decode). After the whole batch is
+    // processed, llama_context::decode calls fold_compact() (sched-synced):
+    // the last-W quantized rows move into ring cells [0..W), all bins are
+    // uploaded to cells [W..W+n_bins), every other cell is cleared, and the
+    // cache returns to the M2 ring/decode regime with constant n_kv.
+    //
+
+    // true if a stock-mode prefill is pending compaction
+    bool fold_needs_compact() const {
+        return stock_mode && !fold_layers.empty();
+    }
+
+    // post-prefill compaction (caller MUST ggml_backend_sched_synchronize first)
+    void fold_compact();
 
     // cache wipe (warmup, chunk boundaries) also wipes the fold state
     void clear(bool data) override;
@@ -130,6 +155,18 @@ private:
     // number of bin cells currently populated (metadata set) in the cache
     size_t bins_in_cells = 0;
 
+    // log(mass) of the bins as UPLOADED (the mask must bias with the masses
+    // of the rows actually in the cache — in stock mode the host bins run
+    // ahead of the uploaded snapshot until compaction)
+    std::vector<float> bin_log_mass;
+
+    // M3 stock (prefill-harvest) mode: entered by find_slot on the first
+    // ubatch larger than the window, cleared by fold_compact(). mutable:
+    // find_slot is const (and runs in prepare()'s dry-run, which sees the
+    // same real ubatches).
+    mutable bool      stock_mode = false;
+    mutable llama_pos stock_round_min_pos = 0; // first pos placed in this stock round
+
     // one-time numerical verification of the host rope+RR pipeline against a
     // graph-written cache row, before the first bin upload
     bool rr_verified = false;
@@ -154,5 +191,7 @@ private:
 
     void upload_dirty_bins(int32_t il, llama_fold_layer_state & st);
 
-    void verify_rr_pipeline();
+    // cell: where the graph wrote the newest ring token (pos % W in ring
+    // mode, pos in stock/prefill mode)
+    void verify_rr_pipeline(uint32_t cell);
 };

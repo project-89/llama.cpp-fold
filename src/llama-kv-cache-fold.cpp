@@ -53,6 +53,9 @@ void llama_kv_cache_fold::clear(bool data) {
     fold_tokens_seen = 0;
     fold_last_logged = 0;
     bins_in_cells    = 0;
+    bin_log_mass.clear();
+    stock_mode = false;
+    stock_round_min_pos = 0;
 }
 
 void llama_kv_cache_fold::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -99,14 +102,22 @@ void llama_kv_cache_fold::fold_commit(
     // i.e. token t's row for head h starts at (t*n_kv_heads + h)*head_dim —
     // exactly the [n_kv * d] per-token layout the fold state wants.
     //
-    // M2: append WITHOUT evicting — eviction runs pre-graph in
+    // M2 ring mode: append WITHOUT evicting — eviction runs pre-graph in
     // fold_pre_ubatch so that the bins are already visible to the graph that
     // overwrites the evicted ring cells.
+    // M3 stock (prefill-harvest) mode: streaming append+evict — the LSM
+    // evolves host-side exactly as in per-token decode (the reference
+    // prefill() semantics); nothing touches the cache until fold_compact().
     const size_t row = (size_t) n_kv_heads * head_dim;
     for (uint32_t t = 0; t < n_tokens; ++t) {
-        st.append_raw(k + t*row, v + t*row, (double) pos[t]);
+        if (stock_mode) {
+            st.append(k + t*row, v + t*row, (double) pos[t]);
+        } else {
+            st.append_raw(k + t*row, v + t*row, (double) pos[t]);
+        }
     }
     GGML_ASSERT(st.ring.size() <= fold_exact_window && "fold ring overflow — fold_pre_ubatch did not run");
+    GGML_ASSERT(st.bins.size() <= FOLD_BINS_MAX);
 
     if (il == fold_layers.begin()->first) {
         // count tokens once (per the first committed layer)
@@ -123,11 +134,16 @@ llama_kv_cache::slot_info llama_kv_cache_fold::find_slot(const llama_ubatch & ub
 
     const uint32_t W = fold_exact_window;
 
-    if (ubatch.n_tokens > W) {
-        LLAMA_LOG_ERROR("%s: fold-kv: ubatch of %u tokens exceeds the exact window %u "
-                "(prefill harvest is M3 — use n_ubatch <= the exact window)\n",
-                __func__, ubatch.n_tokens, W);
-        return { };
+    // M3: a ubatch larger than the window switches to STOCK placement
+    // (cell = pos) for the rest of the batch — exact stock prefill into
+    // transient O(T) cells, harvested + compacted by fold_compact() after
+    // the batch. sticky until compaction so the tail ubatches of the same
+    // prompt (which may be <= W) keep stock placement.
+    if (ubatch.n_tokens > W && !stock_mode) {
+        stock_mode          = true;
+        stock_round_min_pos = ubatch.pos[0];
+        LLAMA_LOG_INFO("%s: fold-kv: prefill harvest mode (ubatch = %u > W = %u): stock placement from pos %d, compaction after the batch\n",
+                __func__, ubatch.n_tokens, W, (int) stock_round_min_pos);
     }
 
     slot_info res = {
@@ -141,12 +157,24 @@ llama_kv_cache::slot_info llama_kv_cache_fold::find_slot(const llama_ubatch & ub
     res.strm[0] = 0;
     res.idxs[0].reserve(ubatch.n_tokens);
 
-    // deterministic ring: token at pos p lives in cell (p mod W).
-    // below the window this reproduces the stock sequential placement
-    // (fresh cache, single stream), so T <= W stays bit-exact.
+    // stock mode: cell = pos (exact prefill; the cache must be sized for the
+    // whole prompt — that is the fold v1 ctx sizing requirement: -c >= T).
+    // ring mode: token at pos p lives in cell (p mod W); below the window
+    // this reproduces the stock sequential placement (fresh cache, single
+    // stream), so T <= W stays bit-exact.
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         GGML_ASSERT(ubatch.pos[i] >= 0);
-        res.idxs[0].push_back((uint32_t) (ubatch.pos[i] % (llama_pos) W));
+        if (stock_mode) {
+            if ((uint32_t) ubatch.pos[i] >= get_size()) {
+                LLAMA_LOG_ERROR("%s: fold-kv: prompt position %d exceeds the cache size %u — "
+                        "fold v1 prefill is transient O(T): set the context size >= the prompt length\n",
+                        __func__, (int) ubatch.pos[i], get_size());
+                return { };
+            }
+            res.idxs[0].push_back((uint32_t) ubatch.pos[i]);
+        } else {
+            res.idxs[0].push_back((uint32_t) (ubatch.pos[i] % (llama_pos) W));
+        }
     }
 
     return res;
@@ -185,17 +213,18 @@ void llama_kv_cache_fold::set_input_kq_mask(ggml_tensor * dst, const llama_ubatc
     // always older than the exact window -> always visible to causal queries)
     llama_kv_cache::set_input_kq_mask(dst, ubatch, causal_attn);
 
-    if (fold_layers.empty()) {
-        return;
-    }
-
+    // bias with the masses of the bins actually UPLOADED (bin_log_mass is a
+    // snapshot kept in sync with the cells: fold_pre_ubatch in ring mode,
+    // fold_compact after a stock-mode prefill; during stock mode the host
+    // bins run ahead of the cells and must NOT be used here).
     // the fold schedule is layer-uniform (same tokens, same evictions, same
     // merges for all fold layers) -> mass/rep_pos are layer-independent and
     // the single per-cache mask is correct for all fold layers.
-    const auto & st = fold_layers.begin()->second;
-    if (st.bins.empty()) {
+    const size_t n_bins = bin_log_mass.size();
+    if (n_bins == 0) {
         return;
     }
+    GGML_ASSERT(n_bins <= FOLD_BINS_MAX && n_bins == bins_in_cells);
 
     const uint32_t W = fold_exact_window;
     const int64_t n_kv     = dst->ne[0];
@@ -203,12 +232,7 @@ void llama_kv_cache_fold::set_input_kq_mask(ggml_tensor * dst, const llama_ubatc
 
     float * data = (float *) dst->data;
 
-    float lm[FOLD_BINS_MAX];
-    const size_t n_bins = st.bins.size();
-    GGML_ASSERT(n_bins <= FOLD_BINS_MAX);
-    for (size_t b = 0; b < n_bins; ++b) {
-        lm[b] = logf((float) st.bins[b].mass);
-    }
+    const float * lm = bin_log_mass.data();
 
     for (int64_t i = 0; i < n_tokens; ++i) {
         float * row = data + i*n_kv;
@@ -222,6 +246,7 @@ void llama_kv_cache_fold::set_input_kq_mask(ggml_tensor * dst, const llama_ubatc
 }
 
 void llama_kv_cache_fold::fold_pre_ubatch(const llama_ubatch & ubatch) {
+    GGML_ASSERT(!stock_mode && "fold_pre_ubatch must not run during a stock-mode prefill");
     if (fold_layers.empty()) {
         return;
     }
@@ -249,7 +274,8 @@ void llama_kv_cache_fold::fold_pre_ubatch(const llama_ubatch & ubatch) {
     // one-time numerical check of the host rope+RR+quantize pipeline against
     // a row the GRAPH wrote (design §4.2 / M0-M1 doc load-time check)
     if (!rr_verified) {
-        verify_rr_pipeline();
+        const auto & stv = fold_layers.begin()->second;
+        verify_rr_pipeline((uint32_t) ((llama_pos) stv.ring.back().pos % (llama_pos) W));
         rr_verified = true;
     }
 
@@ -288,6 +314,125 @@ void llama_kv_cache_fold::fold_pre_ubatch(const llama_ubatch & ubatch) {
     }
 
     bins_in_cells = n_bins;
+
+    // refresh the uploaded-mass snapshot for the mask
+    bin_log_mass.resize(n_bins);
+    for (size_t b = 0; b < n_bins; ++b) {
+        bin_log_mass[b] = logf((float) st0.bins[b].mass);
+    }
+}
+
+//
+// M3 — post-prefill harvest compaction
+//
+
+void llama_kv_cache_fold::fold_compact() {
+    // caller has ggml_backend_sched_synchronize'd: no graph is in flight,
+    // cache rows are safe to read and write host-side (THE sync rule).
+    GGML_ASSERT(stock_mode);
+    GGML_ASSERT(!fold_layers.empty());
+
+    const uint32_t W = fold_exact_window;
+
+    auto & st0 = fold_layers.begin()->second;
+    GGML_ASSERT(st0.ring.size() == W && "stock-mode prefill must have filled the ring");
+
+    // one-time pipeline check against a stock-placed row (cell = pos)
+    if (!rr_verified) {
+        verify_rr_pipeline((uint32_t) st0.ring.back().pos);
+        rr_verified = true;
+    }
+
+    // 1) move the last-W quantized rows into the ring cells [0..W).
+    //    token at pos p: src cell = p (this stock round) or p mod W (already
+    //    in ring place from before the round) -> dst cell = p mod W.
+    //    sources of actual moves all have p >= max(W, round start) > dst, so
+    //    the source and destination cell ranges never collide.
+    size_t n_moved = 0;
+    for (const auto & [il, st] : fold_layers) {
+        GGML_ASSERT(st.ring.size() == W); // layer-uniform schedule
+
+        const int32_t ikv = map_layer_ids.at(il);
+
+        ggml_tensor * k = layers[ikv].k;
+        ggml_tensor * v = layers[ikv].v;
+
+        if (v_trans) {
+            GGML_ABORT("fold-kv: M3 compaction requires the non-transposed V cache (run with -fa on)");
+        }
+
+        const size_t k_row_sz = ggml_row_size(k->type, k->ne[0]);
+        const size_t v_row_sz = ggml_row_size(v->type, v->ne[0]);
+
+        std::vector<uint8_t> buf(std::max(k_row_sz, v_row_sz));
+
+        for (const auto & tok : st.ring) {
+            const llama_pos p   = (llama_pos) tok.pos;
+            const uint32_t  dst = (uint32_t) (p % (llama_pos) W);
+            const uint32_t  src = p >= stock_round_min_pos ? (uint32_t) p : dst;
+
+            if (src == dst) {
+                continue;
+            }
+
+            ggml_backend_tensor_get(k, buf.data(), (size_t) src*k_row_sz, k_row_sz);
+            ggml_backend_tensor_set(k, buf.data(), (size_t) dst*k_row_sz, k_row_sz);
+
+            ggml_backend_tensor_get(v, buf.data(), (size_t) src*v_row_sz, v_row_sz);
+            ggml_backend_tensor_set(v, buf.data(), (size_t) dst*v_row_sz, v_row_sz);
+
+            n_moved++;
+        }
+    }
+
+    // 2) upload ALL bins (the cells' bin region is stale or empty)
+    for (auto & [il, st] : fold_layers) {
+        if (!st.bins.empty()) {
+            st.bins_dirty_from = 0;
+        }
+        upload_dirty_bins(il, st);
+    }
+
+    // 3) rebuild the cell metadata from scratch: ring + bins, nothing else
+    auto & cells = v_cells[0];
+
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (!cells.is_empty(i)) {
+            cells.rm(i);
+        }
+    }
+
+    for (const auto & tok : st0.ring) {
+        const llama_pos p = (llama_pos) tok.pos;
+        const uint32_t  c = (uint32_t) (p % (llama_pos) W);
+        cells.pos_set(c, p);
+        cells.seq_add(c, 0);
+    }
+
+    const size_t n_bins = st0.bins.size();
+    GGML_ASSERT(n_bins <= FOLD_BINS_MAX);
+
+    bin_log_mass.resize(n_bins);
+    for (size_t b = 0; b < n_bins; ++b) {
+        const uint32_t cell = W + (uint32_t) b;
+        cells.pos_set(cell, (llama_pos) (st0.bins[b].sum_pos / st0.bins[b].mass)); // floor(rep_pos)
+        cells.seq_add(cell, 0);
+        bin_log_mass[b] = logf((float) st0.bins[b].mass);
+    }
+
+    bins_in_cells = n_bins;
+
+    // next ring write: token at pos p_last+1 -> cell (p_last+1) mod W
+    v_heads[0] = (uint32_t) (((llama_pos) st0.ring.back().pos + 1) % (llama_pos) W);
+
+    stock_mode = false;
+
+    LLAMA_LOG_INFO("%s: fold-kv: prefill harvest compacted: tokens = %llu, ring = %u, bins = %zu (folded = %llu, popcount ok:%d), rows moved = %zu, live cells = %zu\n",
+            __func__,
+            (unsigned long long) st0.total_tokens, W, n_bins,
+            (unsigned long long) st0.n_folded,
+            n_bins == (size_t) __builtin_popcountll(st0.n_folded),
+            n_moved, (size_t) W + n_bins);
 }
 
 const float * llama_kv_cache_fold::get_freq_factors(int32_t il) {
@@ -497,18 +642,17 @@ void llama_kv_cache_fold::upload_dirty_bins(int32_t il, llama_fold_layer_state &
 
     st.bins_dirty_from = SIZE_MAX;
 }
-void llama_kv_cache_fold::verify_rr_pipeline() {
+void llama_kv_cache_fold::verify_rr_pipeline(uint32_t cell) {
     // compare host rope(+RR)+quantize of the NEWEST ring token (content
-    // frame, integer pos) against the cache row the GRAPH wrote for it.
+    // frame, integer pos) against the cache row the GRAPH wrote for it
+    // (at `cell` — pos mod W in ring mode, pos in stock/prefill mode).
     const int32_t il = fold_layers.begin()->first;
     const auto & st  = fold_layers.begin()->second;
 
     GGML_ASSERT(!st.ring.empty());
     const auto & tok = st.ring.back();
 
-    const uint32_t W    = fold_exact_window;
     const size_t  row_n = (size_t) st.n_kv * st.d;
-    const uint32_t cell = (uint32_t) ((llama_pos) tok.pos % (llama_pos) W);
 
     const int32_t ikv = map_layer_ids.at(il);
 
