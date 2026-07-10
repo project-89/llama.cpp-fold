@@ -48,6 +48,11 @@ struct llama_cparams {
     // Frozen at context-init (graph reservation pins the loop bound).
     uint32_t clr_n_layer_draft;
 
+    // CLR fold-KV: O(log T) geometric-fold base (full-attention) KV cache.
+    bool     fold_kv;           // enable the fold cache for the iswa base child
+    uint32_t fold_exact_window; // number of most-recent tokens kept exact
+    int32_t  fold_rung;         // 0 = floor (log-mass only), 1 = c3l (adds diagonal 2nd moment)
+
     enum llama_pooling_type pooling_type;
 
     ggml_backend_sched_eval_callback cb_eval;

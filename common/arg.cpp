@@ -1366,6 +1366,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CLR_KV"));
     add_opt(common_arg(
+        {"--fold-kv"},
+        "enable CLR fold-KV: O(log T) geometric-fold KV cache for full-attention layers (default: off)",
+        [](common_params & params) {
+            params.fold_kv_enabled = true;
+        }
+    ).set_env("LLAMA_ARG_FOLD_KV"));
+    add_opt(common_arg(
+        {"--fold-exact-window"}, "N",
+        string_format("CLR fold-KV: number of most-recent tokens kept exact (default: %u)", (unsigned) 256),
+        [](common_params & params, int value) {
+            params.fold_exact_window = (uint32_t) value;
+        }
+    ).set_env("LLAMA_ARG_FOLD_EXACT_WINDOW"));
+    add_opt(common_arg(
+        {"--fold-rung"}, "{floor,c3l}",
+        "CLR fold-KV read-correction rung (default: floor)",
+        [](common_params & params, const std::string & value) {
+            if (value == "floor") {
+                params.fold_rung = 0;
+            } else if (value == "c3l") {
+                params.fold_rung = 1;
+            } else {
+                throw std::runtime_error(string_format("error: unknown value for --fold-rung: '%s'\n", value.c_str()));
+            }
+        }
+    ).set_env("LLAMA_ARG_FOLD_RUNG"));
+    add_opt(common_arg(
         {"-p", "--prompt"}, "PROMPT",
         "prompt to start generation with; for system message, use -sys",
         [](common_params & params, const std::string & value) {

@@ -370,7 +370,14 @@ extern "C" {
         // Frozen at context init (graph reservation pins the loop bound).
         uint32_t clr_n_layer_draft;
 
+        // CLR fold-KV: O(log T) geometric-fold KV cache for the full-attention
+        // (iswa base) layers. Recent fold_exact_window tokens stay exact; older
+        // tokens are folded into O(log T) monoid-moment bins.
+        uint32_t fold_exact_window; // number of most-recent tokens kept exact (>= 256)
+        int32_t  fold_rung;         // 0 = floor (log-mass), 1 = c3l (adds diagonal 2nd moment)
+
         // Keep the booleans together and at the end of the struct to avoid misalignment during copy-by-value.
+        bool fold_kv;     // CLR fold-KV: enable the fold cache (see fold_exact_window above)
         bool embeddings;  // if true, extract embeddings (together with logits)
         bool offload_kqv; // offload the KQV ops (including the KV cache) to GPU
         bool no_perf;     // measure performance timings

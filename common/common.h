@@ -546,6 +546,10 @@ struct common_params {
 
     bool clr_enabled       = false; // enable CLR (Coherence Lattice Runtime) inference optimizations
     bool clr_kv_enabled    = false; // enable CLR per-layer KV cache quantization types from GGUF/sidecar
+
+    bool     fold_kv_enabled    = false; // CLR fold-KV: O(log T) geometric-fold base KV cache
+    uint32_t fold_exact_window  = 256;   // CLR fold-KV: number of most-recent tokens kept exact
+    int32_t  fold_rung          = 0;     // CLR fold-KV: 0 = floor, 1 = c3l
     bool single_turn       = false; // single turn chat conversation
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K

@@ -180,6 +180,28 @@ llama_context::llama_context(
         }
     }
 
+    // CLR fold-KV: O(log T) geometric-fold base cache.
+    {
+        cparams.fold_kv           = params.fold_kv;
+        cparams.fold_exact_window = params.fold_exact_window;
+        cparams.fold_rung         = params.fold_rung;
+
+        if (cparams.fold_kv) {
+            if (hparams.swa_type == LLAMA_SWA_TYPE_NONE) {
+                throw std::runtime_error("fold-kv requires an iswa (SWA-pattern) model with full-attention base layers");
+            }
+            if (params.n_seq_max > 1) {
+                throw std::runtime_error("fold-kv supports only a single sequence (n_seq_max = 1)");
+            }
+            if (cparams.fold_exact_window < 256) {
+                LLAMA_LOG_WARN("%s: fold-kv: exact window %u < 256, clamping to 256\n", __func__, cparams.fold_exact_window);
+                cparams.fold_exact_window = 256;
+            }
+            LLAMA_LOG_INFO("%s: fold-kv enabled: exact_window = %u, rung = %s\n",
+                    __func__, cparams.fold_exact_window, cparams.fold_rung == 1 ? "c3l" : "floor");
+        }
+    }
+
     // initialized later
     cparams.pipeline_parallel = false;
 
@@ -2924,6 +2946,9 @@ llama_context_params llama_context_default_params() {
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.clr_n_layer_draft           =*/ 0,
+        /*.fold_exact_window           =*/ 256,
+        /*.fold_rung                   =*/ 0,
+        /*.fold_kv                     =*/ false,
         /*.embeddings                  =*/ false,
         /*.offload_kqv                 =*/ true,
         /*.no_perf                     =*/ true,

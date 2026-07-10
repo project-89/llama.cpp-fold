@@ -26,7 +26,11 @@ public:
                      uint32_t   n_ubatch,
                      uint32_t   n_pad,
         const layer_filter_cb & filter,
-        const  layer_reuse_cb & reuse);
+        const  layer_reuse_cb & reuse,
+        // CLR fold-KV: when enabled, the base child is a llama_kv_cache_fold
+                         bool   fold_kv           = false,
+                     uint32_t   fold_exact_window = 0,
+                      int32_t   fold_rung         = 0);
 
     ~llama_kv_cache_iswa() = default;
 
