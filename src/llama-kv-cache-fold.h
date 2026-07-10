@@ -4,6 +4,7 @@
 #include "llama-fold-state.h"
 
 #include <map>
+#include <vector>
 
 //
 // llama_kv_cache_fold
@@ -43,6 +44,44 @@ public:
 
     // K-shift would rope-shift future bin rows wrongly — permanently off
     bool get_can_shift() const override;
+
+    //
+    // M2: the decode fold is LIVE — bins feed attention
+    //
+    // Cell layout (single stream): [0 .. W) exact ring (roped+RR quantized
+    // rows, stock graph writes at cell = pos mod W), [W .. W+FOLD_BINS_MAX)
+    // bin cells (host-uploaded mean rows, roped at rep_pos + RR block-wise).
+    //
+
+    static constexpr uint32_t FOLD_BINS_MAX = 24; // popcount bound: supports 2^24 folded tokens
+
+    // ring slot policy: token at pos p goes to cell (p mod W)
+    slot_info find_slot(const llama_ubatch & ubatch, bool cont) const override;
+
+    // stock emplacement minus the cross-position purge (which would seq_rm
+    // the low-pos bin cells whenever a ring cell is overwritten)
+    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) override;
+
+    // stock causal mask + additive log(mass) on the visible bin cells
+    void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const override;
+
+    // pre-graph hook (called from llama_context::decode BEFORE process_ubatch):
+    // evict the tokens this ubatch will overwrite from the host exact ring
+    // into the moment bins (LSM merge), then re-upload the changed bins'
+    // mean-K (roped at fractional rep_pos, RR block-wise, quantized) and
+    // mean-V (RR block-wise) into the reserved bin cells, and refresh the
+    // bin cells' metadata (pos = floor(rep_pos)).
+    void fold_pre_ubatch(const llama_ubatch & ubatch);
+
+    // true if this ubatch will evict ring tokens (the caller must then
+    // synchronize the backend before fold_pre_ubatch touches cache rows)
+    bool fold_needs_pre_ubatch(const llama_ubatch & ubatch) const {
+        if (fold_layers.empty()) {
+            return false;
+        }
+        const auto & st = fold_layers.begin()->second;
+        return st.ring.size() + ubatch.n_tokens > fold_exact_window;
+    }
 
     // cache wipe (warmup, chunk boundaries) also wipes the fold state
     void clear(bool data) override;
@@ -87,4 +126,33 @@ private:
 
     uint64_t fold_tokens_seen = 0;
     uint64_t fold_last_logged = 0;
+
+    // number of bin cells currently populated (metadata set) in the cache
+    size_t bins_in_cells = 0;
+
+    // one-time numerical verification of the host rope+RR pipeline against a
+    // graph-written cache row, before the first bin upload
+    bool rr_verified = false;
+
+    // host copies of per-layer rope_freqs freq-factors (lazily downloaded)
+    std::map<int32_t, std::vector<float>> rope_freq_factors;
+
+    // helpers (M2)
+    const float * get_freq_factors(int32_t il);
+
+    // NEOX rope of a [n_kv*d] content-frame row at (possibly fractional) pos,
+    // replicating ggml_rope_ext semantics (ext_factor = 0 path)
+    void host_rope_row(int32_t il, const float * src, float * dst, double pos) const;
+
+    // CLR RR applied BLOCK-WISE (rot is [hd, hd] with hd = scalar
+    // n_embd_head_k = 256 on gemma4-26B, applied to each 256-block of the row)
+    void host_rr_row(const float * src, float * dst, size_t n) const;
+
+    // quantize + upload one K (and one V) row into cell `cell` of layer il
+    void upload_k_row(int32_t il, uint32_t cell, const float * row_f32);
+    void upload_v_row(int32_t il, uint32_t cell, const float * row_f32);
+
+    void upload_dirty_bins(int32_t il, llama_fold_layer_state & st);
+
+    void verify_rr_pipeline();
 };

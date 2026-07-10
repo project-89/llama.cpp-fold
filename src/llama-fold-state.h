@@ -18,6 +18,7 @@
 // This header is deliberately free of llama/ggml includes so that the unit
 // test (tests/test-fold-state.cpp) can use it standalone.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstddef>
 #include <deque>
@@ -66,26 +67,36 @@ struct llama_fold_layer_state {
     uint64_t total_tokens = 0;
     uint64_t n_folded     = 0;
 
+    // index of the first bin whose moments changed since the last upload
+    // (evictions only ever touch the TAIL bin: the new level-0 bin is merged
+    // repeatedly into the last surviving bin, all earlier bins are untouched)
+    size_t bins_dirty_from = SIZE_MAX;
+
     void init(uint32_t n_kv_, uint32_t d_, uint32_t exact_window_, bool c3l_) {
         n_kv = n_kv_; d = d_; exact_window = exact_window_; c3l = c3l_;
     }
 
     // append one token (k, v each [n_kv * d]); evict to bins past the window
     void append(const float * k, const float * v, double pos) {
+        append_raw(k, v, pos);
+        while (ring.size() > exact_window) {
+            evict_oldest();
+        }
+    }
+
+    // append WITHOUT evicting (M2 decode path: eviction runs pre-graph in
+    // fold_pre_ubatch, the post-graph capture commit only appends)
+    void append_raw(const float * k, const float * v, double pos) {
         token_entry t;
         t.k.assign(k, k + (size_t) n_kv * d);
         t.v.assign(v, v + (size_t) n_kv * d);
         t.pos = pos;
         ring.push_back(std::move(t));
         total_tokens++;
-        while (ring.size() > exact_window) {
-            evict_oldest();
-        }
     }
 
     size_t n_entries() const { return ring.size() + bins.size(); }
 
-private:
     void evict_oldest() {
         const token_entry & t = ring.front();
 
@@ -110,6 +121,8 @@ private:
             bins.pop_back();
             bins.back().merge(younger);
         }
+
+        bins_dirty_from = std::min(bins_dirty_from, bins.size() - 1);
 
         ring.pop_front();
     }

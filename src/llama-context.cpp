@@ -1706,6 +1706,13 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     int64_t n_outputs_prev = 0;
 
+    // CLR fold-KV (M2): resolve the fold base cache once per decode call
+    llama_kv_cache_fold * kv_fold = nullptr;
+    if (cparams.fold_kv) {
+        auto * kv_iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get());
+        kv_fold = kv_iswa ? dynamic_cast<llama_kv_cache_fold *>(kv_iswa->get_base()) : nullptr;
+    }
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -1723,6 +1730,17 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
             // needs to happen before the graph is built
             n_outputs = n_outputs_new;
+        }
+
+        // CLR fold-KV (M2): pre-graph fold step — evict the ring tokens this
+        // ubatch will overwrite into the moment bins and upload the changed
+        // bins' mean rows, BEFORE the graph reads the cache (the mask and
+        // n_kv are set later, inside process_ubatch -> mctx->apply()).
+        // note: the previous ubatch's graph may still be running (Metal is
+        // async) — synchronize before reading/writing cache rows host-side.
+        if (kv_fold && kv_fold->fold_needs_pre_ubatch(ubatch)) {
+            ggml_backend_sched_synchronize(sched.get());
+            kv_fold->fold_pre_ubatch(ubatch);
         }
 
         ggml_status status;
@@ -1767,6 +1785,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
             auto * kv_iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get());
             auto * kv_fold = kv_iswa ? dynamic_cast<llama_kv_cache_fold *>(kv_iswa->get_base()) : nullptr;
             if (kv_fold) {
+                // the graph runs async on Metal — the capture tensors are only
+                // valid after the graph completes (M2 fix: M1 raced here)
+                ggml_backend_sched_synchronize(sched.get());
                 std::vector<float> buf_k;
                 std::vector<float> buf_v;
                 for (const auto & cap : res->t_fold_kv) {

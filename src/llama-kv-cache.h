@@ -182,10 +182,12 @@ public:
     // find a slot of kv cells that can hold the ubatch
     // if cont == true, then the slot must be continuous
     // return empty slot_info on failure
-    slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
+    // note: virtual for llama_kv_cache_fold (ring slot policy)
+    virtual slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
-    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
+    // note: virtual for llama_kv_cache_fold (no cross-position purge)
+    virtual void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
     //
     // input API
@@ -203,14 +205,17 @@ public:
 
     void set_input_k_shift(ggml_tensor * dst) const;
 
-    void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
+    // note: virtual for llama_kv_cache_fold (adds per-bin log-mass bias)
+    virtual void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;
     void set_input_v_rot_inv(ggml_tensor * dst) const;  // CLR RR: inverse V rotation
 
-private:
+protected:
+    // note: protected (not private) so that llama_kv_cache_fold can manage the
+    // ring/bin cell regions and upload bin rows directly (fold-kv M2)
     const llama_model & model;
     const llama_hparams & hparams;
 

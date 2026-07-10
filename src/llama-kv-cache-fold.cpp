@@ -3,7 +3,9 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 
 llama_kv_cache_fold::llama_kv_cache_fold(
         const llama_model & model,
@@ -27,7 +29,7 @@ llama_kv_cache_fold::llama_kv_cache_fold(
         fold_rung(fold_rung) {
     GGML_ASSERT(n_seq_max == 1 && "fold-kv supports only a single sequence");
 
-    LLAMA_LOG_INFO("%s: fold-KV base cache: exact_window = %u, rung = %s (M1: fold state maintained, read path stock)\n",
+    LLAMA_LOG_INFO("%s: fold-KV base cache: exact_window = %u, rung = %s, bins_max = 24 (M2: decode fold LIVE — bins feed attention)\n",
             __func__, fold_exact_window, fold_rung == 1 ? "c3l" : "floor");
 
     // CLR RR runtime verdict (design doc §8 residual check): the RR aux
@@ -50,6 +52,7 @@ void llama_kv_cache_fold::clear(bool data) {
     fold_layers.clear();
     fold_tokens_seen = 0;
     fold_last_logged = 0;
+    bins_in_cells    = 0;
 }
 
 void llama_kv_cache_fold::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -95,14 +98,510 @@ void llama_kv_cache_fold::fold_commit(
     // graph capture layout: [head_dim, n_kv_heads, n_tokens] contiguous f32,
     // i.e. token t's row for head h starts at (t*n_kv_heads + h)*head_dim —
     // exactly the [n_kv * d] per-token layout the fold state wants.
+    //
+    // M2: append WITHOUT evicting — eviction runs pre-graph in
+    // fold_pre_ubatch so that the bins are already visible to the graph that
+    // overwrites the evicted ring cells.
     const size_t row = (size_t) n_kv_heads * head_dim;
     for (uint32_t t = 0; t < n_tokens; ++t) {
-        st.append(k + t*row, v + t*row, (double) pos[t]);
+        st.append_raw(k + t*row, v + t*row, (double) pos[t]);
     }
+    GGML_ASSERT(st.ring.size() <= fold_exact_window && "fold ring overflow — fold_pre_ubatch did not run");
 
     if (il == fold_layers.begin()->first) {
         // count tokens once (per the first committed layer)
         fold_tokens_seen += n_tokens;
+    }
+}
+
+//
+// M2 — the live decode fold
+//
+
+llama_kv_cache::slot_info llama_kv_cache_fold::find_slot(const llama_ubatch & ubatch, bool cont) const {
+    GGML_UNUSED(cont);
+
+    const uint32_t W = fold_exact_window;
+
+    if (ubatch.n_tokens > W) {
+        LLAMA_LOG_ERROR("%s: fold-kv: ubatch of %u tokens exceeds the exact window %u "
+                "(prefill harvest is M3 — use n_ubatch <= the exact window)\n",
+                __func__, ubatch.n_tokens, W);
+        return { };
+    }
+
+    slot_info res = {
+        /*.s0   =*/ 0,
+        /*.s1   =*/ 0,
+        /*.strm =*/ { },
+        /*.idxs =*/ { },
+    };
+
+    res.resize(1);
+    res.strm[0] = 0;
+    res.idxs[0].reserve(ubatch.n_tokens);
+
+    // deterministic ring: token at pos p lives in cell (p mod W).
+    // below the window this reproduces the stock sequential placement
+    // (fresh cache, single stream), so T <= W stays bit-exact.
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        GGML_ASSERT(ubatch.pos[i] >= 0);
+        res.idxs[0].push_back((uint32_t) (ubatch.pos[i] % (llama_pos) W));
+    }
+
+    return res;
+}
+
+void llama_kv_cache_fold::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
+    // stock apply_ubatch minus the cross-position purge: overwriting the
+    // oldest ring cell must NOT seq_rm every lower position — the bin cells
+    // (and the rest of the ring) deliberately hold lower positions.
+    assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
+    GGML_ASSERT(sinfo.n_stream() == 1);
+
+    auto & cells = v_cells[sinfo.strm[0]];
+
+    for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
+        const auto idx = sinfo.idxs[0][ii];
+
+        if (!cells.is_empty(idx)) {
+            assert(cells.seq_count(idx) == 1);
+            cells.rm(idx);
+        }
+
+        cells.pos_set(idx, ubatch.pos[ii]);
+
+        for (int32_t s = 0; s < ubatch.n_seq_id[ii]; s++) {
+            cells.seq_add(idx, ubatch.seq_id[ii][s]);
+        }
+    }
+
+    // move the head at the end of the slot
+    v_heads[sinfo.strm[0]] = sinfo.idxs[0].back() + 1;
+}
+
+void llama_kv_cache_fold::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+    // stock fill: causality from cell positions (bins carry pos = floor(rep_pos),
+    // always older than the exact window -> always visible to causal queries)
+    llama_kv_cache::set_input_kq_mask(dst, ubatch, causal_attn);
+
+    if (fold_layers.empty()) {
+        return;
+    }
+
+    // the fold schedule is layer-uniform (same tokens, same evictions, same
+    // merges for all fold layers) -> mass/rep_pos are layer-independent and
+    // the single per-cache mask is correct for all fold layers.
+    const auto & st = fold_layers.begin()->second;
+    if (st.bins.empty()) {
+        return;
+    }
+
+    const uint32_t W = fold_exact_window;
+    const int64_t n_kv     = dst->ne[0];
+    const int64_t n_tokens = ubatch->n_tokens;
+
+    float * data = (float *) dst->data;
+
+    float lm[FOLD_BINS_MAX];
+    const size_t n_bins = st.bins.size();
+    GGML_ASSERT(n_bins <= FOLD_BINS_MAX);
+    for (size_t b = 0; b < n_bins; ++b) {
+        lm[b] = logf((float) st.bins[b].mass);
+    }
+
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        float * row = data + i*n_kv;
+        for (size_t b = 0; b < n_bins; ++b) {
+            const int64_t j = (int64_t) W + b;
+            if (j < n_kv && row[j] != -INFINITY) {
+                row[j] += lm[b];
+            }
+        }
+    }
+}
+
+void llama_kv_cache_fold::fold_pre_ubatch(const llama_ubatch & ubatch) {
+    if (fold_layers.empty()) {
+        return;
+    }
+
+    const uint32_t W = fold_exact_window;
+
+    auto & st0 = fold_layers.begin()->second;
+
+    const int64_t n_evict = (int64_t) st0.ring.size() + ubatch.n_tokens - W;
+    if (n_evict <= 0) {
+        return;
+    }
+
+    // host-side eviction + LSM merge (all fold layers share one schedule)
+    const size_t ring_n = st0.ring.size();
+    for (auto & [il, st] : fold_layers) {
+        GGML_UNUSED(il);
+        GGML_ASSERT(st.ring.size() == ring_n); // layer-uniform schedule
+        for (int64_t e = 0; e < n_evict; ++e) {
+            st.evict_oldest();
+        }
+        GGML_ASSERT(st.bins.size() <= FOLD_BINS_MAX);
+    }
+
+    // one-time numerical check of the host rope+RR+quantize pipeline against
+    // a row the GRAPH wrote (design §4.2 / M0-M1 doc load-time check)
+    if (!rr_verified) {
+        verify_rr_pipeline();
+        rr_verified = true;
+    }
+
+    // upload the changed bins' mean rows
+    for (auto & [il, st] : fold_layers) {
+        upload_dirty_bins(il, st);
+    }
+
+    // refresh bin cell metadata (per-cache; layer-uniform schedule)
+    auto & cells = v_cells[0];
+
+    const size_t n_bins = st0.bins.size();
+
+    for (size_t b = 0; b < std::max(n_bins, bins_in_cells); ++b) {
+        const uint32_t cell = W + (uint32_t) b;
+
+        if (b >= n_bins) {
+            // stale bin cell (bins shrank after an LSM collapse)
+            if (!cells.is_empty(cell)) {
+                cells.rm(cell);
+            }
+            continue;
+        }
+
+        const llama_pos pos_b = (llama_pos) (st0.bins[b].sum_pos / st0.bins[b].mass); // floor(rep_pos)
+
+        if (!cells.is_empty(cell)) {
+            if (cells.pos_get(cell) == pos_b) {
+                continue;
+            }
+            cells.rm(cell);
+        }
+
+        cells.pos_set(cell, pos_b);
+        cells.seq_add(cell, 0);
+    }
+
+    bins_in_cells = n_bins;
+}
+
+const float * llama_kv_cache_fold::get_freq_factors(int32_t il) {
+    auto it = rope_freq_factors.find(il);
+    if (it != rope_freq_factors.end()) {
+        return it->second.empty() ? nullptr : it->second.data();
+    }
+
+    auto & buf = rope_freq_factors[il];
+
+    ggml_tensor * ff = model.layers[il].rope_freqs;
+    if (ff != nullptr) {
+        GGML_ASSERT(ff->type == GGML_TYPE_F32);
+        buf.resize(ggml_nelements(ff));
+        ggml_backend_tensor_get(ff, buf.data(), 0, ggml_nbytes(ff));
+    }
+
+    return buf.empty() ? nullptr : buf.data();
+}
+
+void llama_kv_cache_fold::host_rope_row(int32_t il, const float * src, float * dst, double pos) const {
+    // NEOX rope, ggml_rope_ext semantics with ext_factor = 0 (plain rope,
+    // mscale = attn_factor = 1), per-head over the [n_kv * d] row, at a
+    // possibly FRACTIONAL position (this is the fold's rep_pos fidelity —
+    // ggml only takes integer positions, the host rope does not have to).
+    const auto & st = fold_layers.at(il);
+
+    const int64_t n_dims = hparams.n_rot(il);
+    GGML_ASSERT(n_dims == (int64_t) st.d && n_dims % 2 == 0);
+
+    const float freq_base  = hparams.rope_freq_base_train;
+    const float freq_scale = hparams.rope_freq_scale_train;
+
+    const float * ff = const_cast<llama_kv_cache_fold *>(this)->get_freq_factors(il);
+
+    const double theta_scale = pow((double) freq_base, -2.0/n_dims);
+
+    for (uint32_t h = 0; h < st.n_kv; ++h) {
+        const float * s = src + (size_t) h*st.d;
+        float       * d = dst + (size_t) h*st.d;
+
+        double theta = pos;
+        for (int64_t i0 = 0; i0 < n_dims; i0 += 2) {
+            const int64_t ic = i0/2;
+
+            const float f = ff ? ff[ic] : 1.0f;
+
+            const float t = freq_scale * (float) (theta / f);
+            const float cos_t = cosf(t);
+            const float sin_t = sinf(t);
+
+            const float x0 = s[ic];
+            const float x1 = s[ic + n_dims/2];
+
+            d[ic]            = x0*cos_t - x1*sin_t;
+            d[ic + n_dims/2] = x0*sin_t + x1*cos_t;
+
+            theta *= theta_scale;
+        }
+    }
+}
+
+void llama_kv_cache_fold::host_rr_row(const float * src, float * dst, size_t n) const {
+    if (!clr_rr_enabled) {
+        memcpy(dst, src, n*sizeof(float));
+        return;
+    }
+
+    // the RR aux matrix is [hd, hd] with hd = SCALAR n_embd_head_k (= 256 on
+    // gemma4-26B, half the 512 full-attention head dim); ggml_mul_mat_aux
+    // reshapes the row to hd-columns and multiplies, i.e. the rotation is
+    // applied independently to each consecutive hd-sized BLOCK of the row.
+    // ggml_mul_mat(rot, x): out[m] = sum_k rot(ne0=k, ne1=m) * x[k]
+    //                              = sum_c Pi[m][c] * x[c]  (Pi row-major)
+    const size_t hd = hparams.n_embd_head_k();
+    GGML_ASSERT(n % hd == 0);
+    GGML_ASSERT(clr_rr_matrices.count(hd));
+
+    const float * rr = clr_rr_matrices.at(hd).data();
+
+    for (size_t blk = 0; blk < n; blk += hd) {
+        const float * x = src + blk;
+        float       * y = dst + blk;
+        for (size_t r = 0; r < hd; ++r) {
+            const float * m = rr + r*hd;
+            float acc = 0.0f;
+            for (size_t c = 0; c < hd; ++c) {
+                acc += m[c]*x[c];
+            }
+            y[r] = acc;
+        }
+    }
+}
+
+static void fold_quantize_row(ggml_type type, const float * src, void * dst, int64_t n) {
+    switch (type) {
+        case GGML_TYPE_F32:
+            memcpy(dst, src, n*sizeof(float));
+            break;
+        case GGML_TYPE_F16:
+            ggml_fp32_to_fp16_row(src, (ggml_fp16_t *) dst, n);
+            break;
+        case GGML_TYPE_BF16:
+            ggml_fp32_to_bf16_row(src, (ggml_bf16_t *) dst, n);
+            break;
+        default:
+            ggml_quantize_chunk(type, src, dst, 0, 1, n, nullptr);
+            break;
+    }
+}
+
+void llama_kv_cache_fold::upload_k_row(int32_t il, uint32_t cell, const float * row_f32) {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    ggml_tensor * k = layers[ikv].k;
+
+    const int64_t n_gqa = k->ne[0];
+    const size_t row_sz = ggml_row_size(k->type, n_gqa);
+
+    std::vector<uint8_t> buf(row_sz);
+    fold_quantize_row(k->type, row_f32, buf.data(), n_gqa);
+
+    ggml_backend_tensor_set(k, buf.data(), (size_t) cell*row_sz, row_sz);
+}
+
+void llama_kv_cache_fold::upload_v_row(int32_t il, uint32_t cell, const float * row_f32) {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    ggml_tensor * v = layers[ikv].v;
+
+    const uint32_t n_gqa_l = hparams.n_embd_v_gqa(il);
+
+    if (!v_trans) {
+        // FA layout: one contiguous row per cell ([TAG_V_CACHE_VARIABLE]:
+        // v->ne[0] may exceed the layer's gqa width -> zero-pad)
+        const int64_t n_gqa = v->ne[0];
+        const size_t row_sz = ggml_row_size(v->type, n_gqa);
+
+        std::vector<float> padded;
+        const float * src = row_f32;
+        if ((int64_t) n_gqa_l < n_gqa) {
+            padded.assign(n_gqa, 0.0f);
+            memcpy(padded.data(), row_f32, n_gqa_l*sizeof(float));
+            src = padded.data();
+        }
+
+        std::vector<uint8_t> buf(row_sz);
+        fold_quantize_row(v->type, src, buf.data(), n_gqa);
+
+        ggml_backend_tensor_set(v, buf.data(), (size_t) cell*row_sz, row_sz);
+        return;
+    }
+
+    // transposed (non-FA) layout: element (dim j, cell) at offset j*kv_size + cell.
+    // requires an element-addressable type.
+    const size_t kv_size = get_size();
+
+    switch (v->type) {
+        case GGML_TYPE_F32:
+            for (uint32_t j = 0; j < n_gqa_l; ++j) {
+                ggml_backend_tensor_set(v, &row_f32[j], ((size_t) j*kv_size + cell)*sizeof(float), sizeof(float));
+            }
+            break;
+        case GGML_TYPE_F16:
+            for (uint32_t j = 0; j < n_gqa_l; ++j) {
+                const ggml_fp16_t h = ggml_fp32_to_fp16(row_f32[j]);
+                ggml_backend_tensor_set(v, &h, ((size_t) j*kv_size + cell)*sizeof(ggml_fp16_t), sizeof(ggml_fp16_t));
+            }
+            break;
+        default:
+            GGML_ABORT("fold-kv: transposed V cache with quantized type is not supported (use -fa on or F16 V)");
+    }
+}
+
+void llama_kv_cache_fold::upload_dirty_bins(int32_t il, llama_fold_layer_state & st) {
+    if (st.bins_dirty_from == SIZE_MAX) {
+        return;
+    }
+
+    const uint32_t W = fold_exact_window;
+    const size_t row_n = (size_t) st.n_kv * st.d;
+
+    std::vector<float> mean_k(row_n), mean_v(row_n), tmp(row_n), out(row_n);
+
+    for (size_t b = st.bins_dirty_from; b < st.bins.size(); ++b) {
+        const auto & bin = st.bins[b];
+
+        const double inv_m  = 1.0/(double) bin.mass;
+        const double rep_pos = bin.sum_pos*inv_m;
+
+        for (size_t i = 0; i < row_n; ++i) {
+            mean_k[i] = (float) (bin.sum_k[i]*inv_m);
+            mean_v[i] = (float) (bin.sum_v[i]*inv_m);
+        }
+
+        const uint32_t cell = W + (uint32_t) b;
+
+        // K: rope the content-frame mean at the FLOAT rep_pos, then RR
+        host_rope_row(il, mean_k.data(), tmp.data(), rep_pos);
+        host_rr_row(tmp.data(), out.data(), row_n);
+        upload_k_row(il, cell, out.data());
+
+        // V: RR only (V is not roped; the cache stores RR(v_normed))
+        host_rr_row(mean_v.data(), out.data(), row_n);
+        upload_v_row(il, cell, out.data());
+    }
+
+    st.bins_dirty_from = SIZE_MAX;
+}
+void llama_kv_cache_fold::verify_rr_pipeline() {
+    // compare host rope(+RR)+quantize of the NEWEST ring token (content
+    // frame, integer pos) against the cache row the GRAPH wrote for it.
+    const int32_t il = fold_layers.begin()->first;
+    const auto & st  = fold_layers.begin()->second;
+
+    GGML_ASSERT(!st.ring.empty());
+    const auto & tok = st.ring.back();
+
+    const uint32_t W    = fold_exact_window;
+    const size_t  row_n = (size_t) st.n_kv * st.d;
+    const uint32_t cell = (uint32_t) ((llama_pos) tok.pos % (llama_pos) W);
+
+    const int32_t ikv = map_layer_ids.at(il);
+
+    auto dump_max_diff = [&](const char * what, const float * host, const float * graph) {
+        float md = 0.0f; size_t mi = 0;
+        double nh = 0.0, ng = 0.0, dot = 0.0;
+        for (size_t i = 0; i < row_n; ++i) {
+            const float d = fabsf(host[i] - graph[i]);
+            if (d > md) { md = d; mi = i; }
+            nh  += (double) host[i]*host[i];
+            ng  += (double) graph[i]*graph[i];
+            dot += (double) host[i]*graph[i];
+        }
+        LLAMA_LOG_INFO("fold-kv: RR/rope pipeline check (%s): layer %d, pos %d, cell %u: max |host - graph| = %.3e, |host| = %.4f, |graph| = %.4f, cos = %.6f\n",
+                what, il, (int) tok.pos, cell, md, sqrt(nh), sqrt(ng), dot/(sqrt(nh)*sqrt(ng) + 1e-30));
+        GGML_UNUSED(mi);
+        if (md > 5e-2f) {
+            GGML_ABORT("fold-kv: host rope/RR pipeline DISAGREES with the graph — refusing to upload bins");
+        }
+    };
+
+    // K = quant(RR(rope(k_content, pos))), RR applied block-wise (256)
+    {
+        ggml_tensor * k = layers[ikv].k;
+        GGML_ASSERT((int64_t) row_n == k->ne[0]);
+
+        std::vector<float> host_roped(row_n), host_rr(row_n);
+        host_rope_row(il, tok.k.data(), host_roped.data(), tok.pos);
+        host_rr_row(host_roped.data(), host_rr.data(), row_n);
+
+        const size_t row_sz = ggml_row_size(k->type, row_n);
+        std::vector<uint8_t> host_q(row_sz), graph_q(row_sz);
+        fold_quantize_row(k->type, host_rr.data(), host_q.data(), row_n);
+        ggml_backend_tensor_get(k, graph_q.data(), (size_t) cell*row_sz, row_sz);
+
+        std::vector<float> host_f(row_n), graph_f(row_n);
+        const auto * tt = ggml_get_type_traits(k->type);
+        if (k->type == GGML_TYPE_F32) {
+            memcpy(host_f.data(),  host_q.data(),  row_n*sizeof(float));
+            memcpy(graph_f.data(), graph_q.data(), row_n*sizeof(float));
+        } else {
+            tt->to_float(host_q.data(),  host_f.data(),  row_n);
+            tt->to_float(graph_q.data(), graph_f.data(), row_n);
+        }
+
+        dump_max_diff("K = quant(RR(rope(k)))", host_f.data(), graph_f.data());
+    }
+
+    // V = quant(RR(v_normed)) (no rope on V)
+    {
+        ggml_tensor * v = layers[ikv].v;
+
+        std::vector<float> host_rr(row_n);
+        host_rr_row(tok.v.data(), host_rr.data(), row_n);
+
+        std::vector<float> graph_f(row_n);
+        if (!v_trans) {
+            const int64_t n_gqa = v->ne[0];
+            const size_t row_sz = ggml_row_size(v->type, n_gqa);
+            std::vector<uint8_t> graph_q(row_sz);
+            ggml_backend_tensor_get(v, graph_q.data(), (size_t) cell*row_sz, row_sz);
+            const auto * tt = ggml_get_type_traits(v->type);
+            if (v->type == GGML_TYPE_F32) {
+                memcpy(graph_f.data(), graph_q.data(), row_n*sizeof(float));
+            } else {
+                std::vector<float> full(n_gqa);
+                tt->to_float(graph_q.data(), full.data(), n_gqa);
+                memcpy(graph_f.data(), full.data(), row_n*sizeof(float));
+            }
+        } else {
+            const size_t kv_size = get_size();
+            GGML_ASSERT(v->type == GGML_TYPE_F16 || v->type == GGML_TYPE_F32);
+            for (size_t j = 0; j < row_n; ++j) {
+                if (v->type == GGML_TYPE_F16) {
+                    ggml_fp16_t h;
+                    ggml_backend_tensor_get(v, &h, (j*kv_size + cell)*sizeof(ggml_fp16_t), sizeof(ggml_fp16_t));
+                    graph_f[j] = ggml_fp16_to_fp32(h);
+                } else {
+                    ggml_backend_tensor_get(v, &graph_f[j], (j*kv_size + cell)*sizeof(float), sizeof(float));
+                }
+            }
+        }
+
+        std::vector<float> host_f(row_n);
+        if (v->type == GGML_TYPE_F16) {
+            std::vector<ggml_fp16_t> q(row_n);
+            ggml_fp32_to_fp16_row(host_rr.data(), q.data(), row_n);
+            for (size_t i = 0; i < row_n; ++i) host_f[i] = ggml_fp16_to_fp32(q[i]);
+        } else {
+            host_f = host_rr;
+        }
+
+        dump_max_diff("V = quant(RR(v_normed))", host_f.data(), graph_f.data());
     }
 }
 
