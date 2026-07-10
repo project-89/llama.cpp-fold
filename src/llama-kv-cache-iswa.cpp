@@ -29,7 +29,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     const  layer_reuse_cb & reuse,
                      bool   fold_kv,
                  uint32_t   fold_exact_window,
-                  int32_t   fold_rung) : hparams(model.hparams), unified(unified) {
+                  int32_t   fold_rung,
+                 uint32_t   fold_n_batch) : hparams(model.hparams), unified(unified) {
 
     // chain filters
     const layer_filter_cb filter_base = [&](int32_t il) {
@@ -62,17 +63,28 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         size_swa = size_base;
     }
 
-    LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, size_base);
-
     if (fold_kv) {
         // CLR fold-KV: the base (full-attention) cache is the fold cache.
-        // M0/M1: pass-through storage + host-side fold state.
+        // Its allocation is DECOUPLED from n_ctx: the steady state is the
+        // exact ring [0..W) + bin cells [W..W+BINS_MAX); one llama_decode
+        // call's worth of transient stock (prefill-harvest) rows lives in
+        // [W+BINS_MAX..W+BINS_MAX+n_batch) and is compacted at batch end.
+        // n_ubatch on top is a safety margin; padded to 256 like the SWA
+        // cache, capped at n_ctx (tiny -c setups keep stock allocation).
+        const uint32_t size_fold = std::min(size_base,
+                GGML_PAD(fold_exact_window + llama_kv_cache_fold::FOLD_BINS_MAX + fold_n_batch + n_ubatch, 256));
+
+        LLAMA_LOG_INFO("%s: creating non-SWA (fold) KV cache, size = %u cells (n_ctx = %u, W = %u, bins_max = %u, n_batch = %u)\n",
+                __func__, size_fold, size_base, fold_exact_window, llama_kv_cache_fold::FOLD_BINS_MAX, fold_n_batch);
+
         kv_base = std::make_unique<llama_kv_cache_fold>(
                 model, type_k, type_v,
-                v_trans, offload, unified, size_base, n_seq_max, n_pad,
+                v_trans, offload, unified, size_fold, n_seq_max, n_pad,
                 0, LLAMA_SWA_TYPE_NONE, filter_base, reuse,
                 fold_exact_window, fold_rung);
     } else {
+        LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, size_base);
+
         kv_base = std::make_unique<llama_kv_cache>(
                 model, type_k, type_v,
                 v_trans, offload, unified, size_base, n_seq_max, n_pad,

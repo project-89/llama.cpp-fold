@@ -90,8 +90,11 @@ public:
     // M3 — prefill harvest + compaction
     //
     // A ubatch larger than the exact window switches the cache into STOCK
-    // placement mode (cell = pos; the cache must be sized for the full
-    // prompt — transient O(T) cells, exact stock prefill). fold_commit still
+    // placement mode (cell = W + BINS_MAX + pos - round_start: transient
+    // cells for ONE llama_decode call — the cache is allocated at
+    // ~W + BINS_MAX + n_batch, independent of n_ctx; prompts longer than
+    // n_batch stream as several batches, each compacted at its end; exact
+    // stock prefill within each batch). fold_commit still
     // harvests the content-frame capture host-side (streaming LSM: ring +
     // bins evolve exactly as in per-token decode). After the whole batch is
     // processed, llama_context::decode calls fold_compact() (sched-synced):

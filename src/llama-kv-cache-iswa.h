@@ -28,9 +28,13 @@ public:
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
         // CLR fold-KV: when enabled, the base child is a llama_kv_cache_fold
+        // sized at exact_window + bins + fold_n_batch (NOT kv_size = n_ctx):
+        // the ring/bins are the steady state, fold_n_batch cells host the
+        // transient stock rows of one llama_decode call (prefill harvest)
                          bool   fold_kv           = false,
                      uint32_t   fold_exact_window = 0,
-                      int32_t   fold_rung         = 0);
+                      int32_t   fold_rung         = 0,
+                     uint32_t   fold_n_batch      = 0);
 
     ~llama_kv_cache_iswa() = default;
 

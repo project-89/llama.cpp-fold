@@ -135,10 +135,11 @@ llama_kv_cache::slot_info llama_kv_cache_fold::find_slot(const llama_ubatch & ub
     const uint32_t W = fold_exact_window;
 
     // M3: a ubatch larger than the window switches to STOCK placement
-    // (cell = pos) for the rest of the batch — exact stock prefill into
-    // transient O(T) cells, harvested + compacted by fold_compact() after
-    // the batch. sticky until compaction so the tail ubatches of the same
-    // prompt (which may be <= W) keep stock placement.
+    // (transient cells past the ring+bins) for the rest of the batch —
+    // exact stock prefill into transient O(n_batch) cells, harvested +
+    // compacted by fold_compact() after the batch. sticky until compaction
+    // so the tail ubatches of the same prompt (which may be <= W) keep
+    // stock placement.
     if (ubatch.n_tokens > W && !stock_mode) {
         stock_mode          = true;
         stock_round_min_pos = ubatch.pos[0];
@@ -157,21 +158,32 @@ llama_kv_cache::slot_info llama_kv_cache_fold::find_slot(const llama_ubatch & ub
     res.strm[0] = 0;
     res.idxs[0].reserve(ubatch.n_tokens);
 
-    // stock mode: cell = pos (exact prefill; the cache must be sized for the
-    // whole prompt — that is the fold v1 ctx sizing requirement: -c >= T).
+    // stock mode: cell = stock_base + (pos - round start) — the transient
+    // stock region lives AFTER the ring and the bin cells, so the cache is
+    // sized at ~W + BINS_MAX + n_batch, independent of n_ctx. One stock
+    // round is one llama_decode call (compacted at its end), so n_batch
+    // cells bound it; overflow means a one-shot prefill bigger than the
+    // allocation — stream with -b instead.
     // ring mode: token at pos p lives in cell (p mod W); below the window
     // this reproduces the stock sequential placement (fresh cache, single
     // stream), so T <= W stays bit-exact.
+    const uint32_t stock_base = W + FOLD_BINS_MAX;
+
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         GGML_ASSERT(ubatch.pos[i] >= 0);
         if (stock_mode) {
-            if ((uint32_t) ubatch.pos[i] >= get_size()) {
-                LLAMA_LOG_ERROR("%s: fold-kv: prompt position %d exceeds the cache size %u — "
-                        "fold v1 prefill is transient O(T): set the context size >= the prompt length\n",
-                        __func__, (int) ubatch.pos[i], get_size());
+            GGML_ASSERT(ubatch.pos[i] >= stock_round_min_pos);
+            const uint64_t cell = (uint64_t) stock_base + (uint64_t) (ubatch.pos[i] - stock_round_min_pos);
+            if (cell >= get_size()) {
+                LLAMA_LOG_ERROR("%s: fold-kv: stock round of %d+ tokens exceeds the transient region "
+                        "(%u cells = cache size %u - ring %u - bins %u) — the fold cache is allocated "
+                        "for n_batch transient rows: stream the prompt with -b <= %u\n",
+                        __func__, (int) (ubatch.pos[i] - stock_round_min_pos + 1),
+                        get_size() - stock_base, get_size(), W, FOLD_BINS_MAX,
+                        get_size() - stock_base);
                 return { };
             }
-            res.idxs[0].push_back((uint32_t) ubatch.pos[i]);
+            res.idxs[0].push_back((uint32_t) cell);
         } else {
             res.idxs[0].push_back((uint32_t) (ubatch.pos[i] % (llama_pos) W));
         }
@@ -337,17 +349,22 @@ void llama_kv_cache_fold::fold_compact() {
     auto & st0 = fold_layers.begin()->second;
     GGML_ASSERT(st0.ring.size() == W && "stock-mode prefill must have filled the ring");
 
-    // one-time pipeline check against a stock-placed row (cell = pos)
+    const uint32_t stock_base = W + FOLD_BINS_MAX;
+
+    // one-time pipeline check against a stock-placed row
+    // (cell = stock_base + pos - round start; ring.back() is the round's
+    // newest token — a stock round is > W tokens, so it is always in-round)
     if (!rr_verified) {
-        verify_rr_pipeline((uint32_t) st0.ring.back().pos);
+        verify_rr_pipeline(stock_base + (uint32_t) ((llama_pos) st0.ring.back().pos - stock_round_min_pos));
         rr_verified = true;
     }
 
     // 1) move the last-W quantized rows into the ring cells [0..W).
-    //    token at pos p: src cell = p (this stock round) or p mod W (already
-    //    in ring place from before the round) -> dst cell = p mod W.
-    //    sources of actual moves all have p >= max(W, round start) > dst, so
-    //    the source and destination cell ranges never collide.
+    //    token at pos p: src cell = stock_base + (p - round start) (this
+    //    stock round) or p mod W (already in ring place from before the
+    //    round) -> dst cell = p mod W. sources of actual moves are all
+    //    >= stock_base = W + BINS_MAX > any dst < W, so the source and
+    //    destination cell ranges never collide.
     size_t n_moved = 0;
     for (const auto & [il, st] : fold_layers) {
         GGML_ASSERT(st.ring.size() == W); // layer-uniform schedule
@@ -369,7 +386,9 @@ void llama_kv_cache_fold::fold_compact() {
         for (const auto & tok : st.ring) {
             const llama_pos p   = (llama_pos) tok.pos;
             const uint32_t  dst = (uint32_t) (p % (llama_pos) W);
-            const uint32_t  src = p >= stock_round_min_pos ? (uint32_t) p : dst;
+            const uint32_t  src = p >= stock_round_min_pos
+                    ? stock_base + (uint32_t) (p - stock_round_min_pos)
+                    : dst;
 
             if (src == dst) {
                 continue;

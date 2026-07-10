@@ -96,6 +96,11 @@ int main(int argc, char ** argv) {
                                        : (uint32_t) std::max(512, n_prompt); // default: ONE llama_decode call
     cparams.n_ubatch = 512;
     cparams.n_seq_max = 1;
+    // default swa_full = true allocates the SWA child at n_ctx (an O(n_ctx)
+    // RSS term AND an O(n_ctx) mask span that drags decode t/s down with
+    // context). fold-bench is single-seq streaming with no rollback — the
+    // rolling SWA cache (n_swa + n_ubatch cells) is the correct semantics.
+    cparams.swa_full = false;
     cparams.fold_kv = fold_kv;
     cparams.fold_exact_window = fold_exact_window;
 
