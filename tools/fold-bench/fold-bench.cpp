@@ -37,6 +37,9 @@ int main(int argc, char ** argv) {
     int n_prefill = 0;
     int n_tf      = 0;
     bool fold_kv = false;
+    bool fold_unfold = false;
+    float fold_unfold_tau = 0.52f;
+    int fold_unfold_span = 16;
     uint32_t fold_exact_window = 256;
     int n_batch_cli = 0; // 0 = whole prompt in one llama_decode call (v1 harvest); >0 = streaming fold-as-you-go
 
@@ -50,6 +53,9 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--tf") && i + 1 < argc) { n_tf = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) { dump_path = argv[++i]; }
         else if (!strcmp(argv[i], "--fold-kv")) { fold_kv = true; }
+        else if (!strcmp(argv[i], "--fold-unfold")) { fold_unfold = true; }
+        else if (!strcmp(argv[i], "--fold-unfold-tau") && i + 1 < argc) { fold_unfold_tau = (float) atof(argv[++i]); }
+        else if (!strcmp(argv[i], "--fold-unfold-span") && i + 1 < argc) { fold_unfold_span = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--fold-exact-window") && i + 1 < argc) { fold_exact_window = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "-b") && i + 1 < argc) { n_batch_cli = atoi(argv[++i]); }
         else { fprintf(stderr, "unknown arg: %s\n", argv[i]); return 1; }
@@ -102,6 +108,9 @@ int main(int argc, char ** argv) {
     // rolling SWA cache (n_swa + n_ubatch cells) is the correct semantics.
     cparams.swa_full = false;
     cparams.fold_kv = fold_kv;
+    cparams.fold_unfold = fold_unfold;
+    cparams.fold_unfold_tau = fold_unfold_tau;
+    cparams.fold_unfold_span = fold_unfold_span;
     cparams.fold_exact_window = fold_exact_window;
 
     llama_context * ctx = llama_init_from_model(model, cparams);

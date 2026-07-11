@@ -34,7 +34,10 @@ public:
                          bool   fold_kv           = false,
                      uint32_t   fold_exact_window = 0,
                       int32_t   fold_rung         = 0,
-                     uint32_t   fold_n_batch      = 0);
+                     uint32_t   fold_n_batch      = 0,
+                         bool   fold_unfold       = false,
+                        float   fold_unfold_tau   = 0.0f,
+                      int32_t   fold_unfold_span  = 0);
 
     ~llama_kv_cache_iswa() = default;
 

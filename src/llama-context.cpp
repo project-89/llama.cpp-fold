@@ -187,6 +187,9 @@ llama_context::llama_context(
         cparams.fold_kv           = params.fold_kv;
         cparams.fold_exact_window = params.fold_exact_window;
         cparams.fold_rung         = params.fold_rung;
+        cparams.fold_unfold       = params.fold_unfold;
+        cparams.fold_unfold_tau   = params.fold_unfold_tau;
+        cparams.fold_unfold_span  = params.fold_unfold_span;
 
         if (cparams.fold_kv) {
             if (hparams.swa_type == LLAMA_SWA_TYPE_NONE) {
@@ -199,8 +202,17 @@ llama_context::llama_context(
                 LLAMA_LOG_WARN("%s: fold-kv: exact window %u < 256, clamping to 256\n", __func__, cparams.fold_exact_window);
                 cparams.fold_exact_window = 256;
             }
+            if (cparams.fold_unfold) {
+                if (cparams.fold_unfold_span < 0) {
+                    cparams.fold_unfold_span = 0;
+                }
+                LLAMA_LOG_INFO("%s: fold-kv: index-triggered UNFOLD enabled (tau = %.3f, span = +/-%d)\n",
+                        __func__, (double) cparams.fold_unfold_tau, cparams.fold_unfold_span);
+            }
             LLAMA_LOG_INFO("%s: fold-kv enabled: exact_window = %u, rung = %s\n",
                     __func__, cparams.fold_exact_window, cparams.fold_rung == 1 ? "c3l" : "floor");
+        } else {
+            cparams.fold_unfold = false;
         }
     }
 
@@ -3011,7 +3023,10 @@ llama_context_params llama_context_default_params() {
         /*.clr_n_layer_draft           =*/ 0,
         /*.fold_exact_window           =*/ 256,
         /*.fold_rung                   =*/ 0,
+        /*.fold_unfold_tau             =*/ 0.52f,
+        /*.fold_unfold_span            =*/ 16,
         /*.fold_kv                     =*/ false,
+        /*.fold_unfold                 =*/ false,
         /*.embeddings                  =*/ false,
         /*.offload_kqv                 =*/ true,
         /*.no_perf                     =*/ true,

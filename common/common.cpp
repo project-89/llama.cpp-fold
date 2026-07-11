@@ -1484,6 +1484,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.fold_kv           = params.fold_kv_enabled;
     cparams.fold_exact_window = params.fold_exact_window;
     cparams.fold_rung         = params.fold_rung;
+    cparams.fold_unfold       = params.fold_unfold;
+    cparams.fold_unfold_tau   = params.fold_unfold_tau;
+    cparams.fold_unfold_span  = params.fold_unfold_span;
 
     return cparams;
 }

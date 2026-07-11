@@ -22,12 +22,23 @@ llama_kv_cache_fold::llama_kv_cache_fold(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
                  uint32_t   fold_exact_window,
-                  int32_t   fold_rung) :
+                  int32_t   fold_rung,
+                     bool   fold_unfold,
+                    float   fold_unfold_tau,
+                  int32_t   fold_unfold_span) :
         llama_kv_cache(model, type_k, type_v, v_trans, offload, unified,
                        kv_size, n_seq_max, n_pad, n_swa, swa_type, filter, reuse),
         fold_exact_window(fold_exact_window),
-        fold_rung(fold_rung) {
+        fold_rung(fold_rung),
+        fold_unfold(fold_unfold),
+        fold_unfold_tau(fold_unfold_tau),
+        fold_unfold_span(fold_unfold_span) {
     GGML_ASSERT(n_seq_max == 1 && "fold-kv supports only a single sequence");
+
+    if (fold_unfold) {
+        LLAMA_LOG_INFO("%s: fold-KV: index-triggered UNFOLD active — retaining evicted exact rows (f16), tau = %.3f, span = +/-%d, cap = %u\n",
+                __func__, (double) fold_unfold_tau, fold_unfold_span, FOLD_UNFOLD_CAP);
+    }
 
     LLAMA_LOG_INFO("%s: fold-KV base cache: exact_window = %u, rung = %s, bins_max = 24 (M2: decode fold LIVE — bins feed attention)\n",
             __func__, fold_exact_window, fold_rung == 1 ? "c3l" : "floor");
@@ -50,6 +61,7 @@ bool llama_kv_cache_fold::get_can_shift() const {
 void llama_kv_cache_fold::clear(bool data) {
     llama_kv_cache::clear(data);
     fold_layers.clear();
+    unfold_idx.clear();
     fold_tokens_seen = 0;
     fold_last_logged = 0;
     bins_in_cells    = 0;
@@ -95,6 +107,7 @@ void llama_kv_cache_fold::fold_commit(
     auto & st = fold_layers[il];
     if (st.d == 0) {
         st.init(n_kv_heads, head_dim, fold_exact_window, fold_rung == 1);
+        st.retain = fold_unfold;
     }
     GGML_ASSERT(st.n_kv == n_kv_heads && st.d == head_dim);
 
@@ -446,6 +459,15 @@ void llama_kv_cache_fold::fold_compact() {
 
     stock_mode = false;
 
+    // U0: build/refresh the retained-key cosine index and, when requested,
+    // run the index-correctness self-test (host-side, no cache-row access).
+    if (fold_unfold) {
+        unfold_index_sync();
+        if (std::getenv("LLAMA_FOLD_UNFOLD_SELFTEST")) {
+            unfold_index_selftest(fold_layers.begin()->first);
+        }
+    }
+
     LLAMA_LOG_INFO("%s: fold-kv: prefill harvest compacted: tokens = %llu, ring = %u, bins = %zu (folded = %llu, popcount ok:%d), rows moved = %zu, live cells = %zu\n",
             __func__,
             (unsigned long long) st0.total_tokens, W, n_bins,
@@ -793,4 +815,163 @@ void llama_kv_cache_fold::fold_debug_log() {
 const llama_fold_layer_state * llama_kv_cache_fold::get_fold_state(int32_t il) const {
     auto it = fold_layers.find(il);
     return it == fold_layers.end() ? nullptr : &it->second;
+}
+
+//
+// U0 — host-side cosine key index over retained exact evicted rows
+//
+
+size_t llama_kv_cache_fold::unfold_retained_bytes() const {
+    size_t b = 0;
+    for (const auto & [il, st] : fold_layers) {
+        GGML_UNUSED(il);
+        b += st.retained_bytes();
+    }
+    return b;
+}
+
+void llama_kv_cache_fold::unfold_index_sync() {
+    if (!fold_unfold) {
+        return;
+    }
+    for (auto & [il, st] : fold_layers) {
+        if (!st.retain) {
+            continue;
+        }
+        auto & idx = unfold_idx[il];
+        const size_t M   = st.n_retained();
+        const size_t row = (size_t) st.n_kv * st.d;
+        if (idx.n >= M) {
+            continue;
+        }
+        idx.kr.resize(M * row);
+
+        std::vector<float> kf(row), kr(row);
+        for (size_t i = idx.n; i < M; ++i) {
+            // unpack the retained content-frame key (f16 -> f32)
+            const uint16_t * src = st.ret_k.data() + i*row;
+            for (size_t j = 0; j < row; ++j) {
+                kf[j] = llama_fold_f16_to_f32(src[j]);
+            }
+            // rope at its true position (content frame -> rope frame, pre-RR)
+            host_rope_row(il, kf.data(), kr.data(), (double) st.ret_pos[i]);
+            // L2-normalize per kv head
+            float * dst = idx.kr.data() + i*row;
+            for (uint32_t h = 0; h < st.n_kv; ++h) {
+                const float * s = kr.data() + (size_t) h*st.d;
+                float * o = dst + (size_t) h*st.d;
+                double nrm = 0.0;
+                for (uint32_t c = 0; c < st.d; ++c) nrm += (double) s[c]*s[c];
+                const float inv = nrm > 0.0 ? (float) (1.0/std::sqrt(nrm)) : 0.0f;
+                for (uint32_t c = 0; c < st.d; ++c) o[c] = s[c]*inv;
+            }
+        }
+        idx.n = M;
+    }
+}
+
+double llama_kv_cache_fold::unfold_index_selftest(int32_t il) const {
+    auto its = fold_layers.find(il);
+    auto iti = unfold_idx.find(il);
+    if (its == fold_layers.end() || iti == unfold_idx.end()) {
+        return -1.0;
+    }
+    const auto & st  = its->second;
+    const auto & idx = iti->second;
+
+    const size_t M   = idx.n;
+    const uint32_t d = st.d;
+    const size_t row = (size_t) st.n_kv * d;
+    if (M == 0) {
+        return -1.0;
+    }
+
+    // sample up to 128 rows spread across the eviction order (always include
+    // row 0 = the oldest / farthest-past-window "deep needle")
+    const size_t n_sample = std::min<size_t>(128, M);
+    size_t rank1 = 0, tested = 0;
+    size_t deep_row = 0; bool deep_ok = false;
+
+    for (size_t s = 0; s < n_sample; ++s) {
+        const size_t i = (s == 0) ? 0 : (s * (M - 1)) / (n_sample - 1 > 0 ? n_sample - 1 : 1);
+        // query = row i's own roped+normalized key, per kv head (self-match)
+        size_t best = SIZE_MAX; float best_s = -2.0f;
+        const float * qi = idx.kr.data() + i*row;
+        for (size_t j = 0; j < M; ++j) {
+            const float * kj = idx.kr.data() + j*row;
+            float acc = 0.0f;
+            // max over kv heads of the per-head cosine (heads share rows here)
+            for (uint32_t h = 0; h < st.n_kv; ++h) {
+                float s2 = 0.0f;
+                const float * qq = qi + (size_t) h*d;
+                const float * kk = kj + (size_t) h*d;
+                for (uint32_t c = 0; c < d; ++c) s2 += qq[c]*kk[c];
+                if (s2 > acc) acc = s2;
+            }
+            if (acc > best_s) { best_s = acc; best = j; }
+        }
+        tested++;
+        if (best == i) {
+            rank1++;
+            if (i == 0) deep_ok = true;
+        }
+        if (i == 0) deep_row = best;
+    }
+
+    const double frac = (double) rank1 / (double) std::max<size_t>(tested, 1);
+    LLAMA_LOG_INFO("fold-kv: UNFOLD index self-test (layer %d): retained M = %zu, tested = %zu, rank-1 = %zu (%.1f%%), deep-needle(row0) rank-1 = %s (best row %zu), retained = %.1f MB\n",
+            il, M, tested, rank1, 100.0*frac, deep_ok ? "YES" : "NO", deep_row,
+            unfold_retained_bytes()/1024.0/1024.0);
+    return frac;
+}
+
+llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
+        int32_t il, const float * q_roped, uint32_t n_head) const {
+    unfold_hit hit;
+
+    auto its = fold_layers.find(il);
+    auto iti = unfold_idx.find(il);
+    if (its == fold_layers.end() || iti == unfold_idx.end()) {
+        return hit;
+    }
+    const auto & st  = its->second;
+    const auto & idx = iti->second;
+
+    const size_t M   = idx.n;
+    const uint32_t d = st.d;
+    const size_t row = (size_t) st.n_kv * d;
+    if (M == 0 || n_head == 0) {
+        return hit;
+    }
+    GGML_ASSERT(n_head % st.n_kv == 0);
+    const uint32_t n_groups = n_head / st.n_kv;
+
+    // L2-normalize the query heads once
+    std::vector<float> qh((size_t) n_head*d);
+    for (uint32_t h = 0; h < n_head; ++h) {
+        const float * s = q_roped + (size_t) h*d;
+        float * o = qh.data() + (size_t) h*d;
+        double nrm = 0.0;
+        for (uint32_t c = 0; c < d; ++c) nrm += (double) s[c]*s[c];
+        const float inv = nrm > 0.0 ? (float) (1.0/std::sqrt(nrm)) : 0.0f;
+        for (uint32_t c = 0; c < d; ++c) o[c] = s[c]*inv;
+    }
+
+    // brute-force cosine: head h scored against kv head (h / n_groups)
+    for (size_t i = 0; i < M; ++i) {
+        const float * krow = idx.kr.data() + i*row;
+        for (uint32_t h = 0; h < n_head; ++h) {
+            const uint32_t g = h / n_groups;
+            const float * kk = krow + (size_t) g*d;
+            const float * qq = qh.data() + (size_t) h*d;
+            float s = 0.0f;
+            for (uint32_t c = 0; c < d; ++c) s += qq[c]*kk[c];
+            if (s > hit.score) {
+                hit.score = s;
+                hit.row   = (int64_t) i;
+                hit.pos   = (double) st.ret_pos[i];
+            }
+        }
+    }
+    return hit;
 }

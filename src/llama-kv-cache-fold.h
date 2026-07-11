@@ -38,7 +38,10 @@ public:
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
                      uint32_t   fold_exact_window,
-                      int32_t   fold_rung);
+                      int32_t   fold_rung,
+                         bool   fold_unfold      = false,
+                        float   fold_unfold_tau  = 0.0f,
+                      int32_t   fold_unfold_span = 0);
 
     ~llama_kv_cache_fold() = default;
 
@@ -53,7 +56,8 @@ public:
     // bin cells (host-uploaded mean rows, roped at rep_pos + RR block-wise).
     //
 
-    static constexpr uint32_t FOLD_BINS_MAX = 24; // popcount bound: supports 2^24 folded tokens
+    static constexpr uint32_t FOLD_BINS_MAX   = 24; // popcount bound: supports 2^24 folded tokens
+    static constexpr uint32_t FOLD_UNFOLD_CAP = 64; // max exact rows re-uploaded by the unfold controller
 
     // ring slot policy: token at pos p goes to cell (p mod W)
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const override;
@@ -146,9 +150,57 @@ public:
     uint32_t get_fold_exact_window() const { return fold_exact_window; }
     int32_t  get_fold_rung()         const { return fold_rung; }
 
+    //
+    // U0 — index-triggered unfold: host-side cosine key index over the
+    // retained exact evicted rows (rope-frame match, RR-invariant).
+    //
+
+    bool unfold_enabled() const { return fold_unfold; }
+
+    struct unfold_hit {
+        float   score = -1.0f; // best top-1 cosine over all (head, retained row)
+        int64_t row   = -1;    // best retained-row index (eviction order)
+        double  pos   = -1.0;  // its true position
+    };
+
+    // refresh the per-layer roped+normalized retained-key matrices from the
+    // fold state (incremental; ropes only newly-retained rows). Call under the
+    // sync rule is NOT required — reads host-side fold state only.
+    void unfold_index_sync();
+
+    // top-1 cosine of one full-attention layer's roped query against layer il's
+    // retained roped keys (per kv head, GQA-grouped). q_roped: [n_head*d] f32
+    // (the graph's Qcur_pos, pre-RR — RR is orthogonal so cosine is invariant).
+    unfold_hit unfold_index_top1(int32_t il, const float * q_roped, uint32_t n_head) const;
+
+    // index-correctness self-test (U0 gate b): for a sample of retained rows,
+    // query the index with that row's own roped key and confirm it returns
+    // rank-1. Also verifies a "deep needle" row (the oldest / farthest-past
+    // retained row) is recoverable. Logs a report; returns rank-1 fraction.
+    // Mirrors the Python EvictedKeyIndex top-1 test.
+    double unfold_index_selftest(int32_t il) const;
+
+    // total retained-store bytes across all fold layers (K+V f16, pos f32)
+    size_t unfold_retained_bytes() const;
+    size_t unfold_retained_rows()  const {
+        return fold_layers.empty() ? 0 : fold_layers.begin()->second.n_retained();
+    }
+
 private:
     const uint32_t fold_exact_window;
     const int32_t  fold_rung; // 0 = floor, 1 = c3l
+
+    const bool    fold_unfold      = false;
+    const float   fold_unfold_tau  = 0.0f;
+    const int32_t fold_unfold_span = 0;
+
+    // per-layer roped + L2-normalized retained-key matrix (the brute-force
+    // cosine index). rows extended incrementally as retention grows.
+    struct unfold_index_t {
+        std::vector<float> kr; // [n * n_kv * d] roped, per-kv-head L2-normalized
+        size_t n = 0;          // rows already roped into kr
+    };
+    std::map<int32_t, unfold_index_t> unfold_idx;
 
     std::map<int32_t, llama_fold_layer_state> fold_layers;
 

@@ -375,9 +375,12 @@ extern "C" {
         // tokens are folded into O(log T) monoid-moment bins.
         uint32_t fold_exact_window; // number of most-recent tokens kept exact (>= 256)
         int32_t  fold_rung;         // 0 = floor (log-mass), 1 = c3l (adds diagonal 2nd moment)
+        float    fold_unfold_tau;   // index-triggered unfold: top-1 cosine trigger threshold
+        int32_t  fold_unfold_span;  // index-triggered unfold: +/- neighbours re-uploaded on a hit
 
         // Keep the booleans together and at the end of the struct to avoid misalignment during copy-by-value.
         bool fold_kv;     // CLR fold-KV: enable the fold cache (see fold_exact_window above)
+        bool fold_unfold; // CLR fold-KV: index-triggered unfold (exact needle recall); requires fold_kv
         bool embeddings;  // if true, extract embeddings (together with logits)
         bool offload_kqv; // offload the KQV ops (including the KV cache) to GPU
         bool no_perf;     // measure performance timings

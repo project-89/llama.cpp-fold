@@ -1393,6 +1393,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_FOLD_RUNG"));
     add_opt(common_arg(
+        {"--fold-unfold"},
+        "enable CLR fold-KV index-triggered unfold (exact needle recall; requires --fold-kv)",
+        [](common_params & params) {
+            params.fold_unfold = true;
+        }
+    ).set_env("LLAMA_ARG_FOLD_UNFOLD"));
+    add_opt(common_arg(
+        {"--fold-unfold-tau"}, "F",
+        string_format("CLR fold-KV: unfold top-1 cosine trigger threshold (default: %.2f)", 0.52),
+        [](common_params & params, const std::string & value) {
+            params.fold_unfold_tau = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_FOLD_UNFOLD_TAU"));
+    add_opt(common_arg(
+        {"--fold-unfold-span"}, "N",
+        string_format("CLR fold-KV: unfold +/- neighbours re-uploaded on a hit (default: %d)", 16),
+        [](common_params & params, int value) {
+            params.fold_unfold_span = value;
+        }
+    ).set_env("LLAMA_ARG_FOLD_UNFOLD_SPAN"));
+    add_opt(common_arg(
         {"-p", "--prompt"}, "PROMPT",
         "prompt to start generation with; for system message, use -sys",
         [](common_params & params, const std::string & value) {

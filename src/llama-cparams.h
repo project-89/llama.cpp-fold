@@ -52,6 +52,9 @@ struct llama_cparams {
     bool     fold_kv;           // enable the fold cache for the iswa base child
     uint32_t fold_exact_window; // number of most-recent tokens kept exact
     int32_t  fold_rung;         // 0 = floor (log-mass only), 1 = c3l (adds diagonal 2nd moment)
+    bool     fold_unfold;       // index-triggered unfold: retain evicted exact rows + re-upload on a cosine hit
+    float    fold_unfold_tau;   // top-1 cosine trigger threshold (rope frame)
+    int32_t  fold_unfold_span;  // +/- neighbours re-uploaded around a matched row
 
     enum llama_pooling_type pooling_type;
 

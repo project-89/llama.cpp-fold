@@ -550,6 +550,9 @@ struct common_params {
     bool     fold_kv_enabled    = false; // CLR fold-KV: O(log T) geometric-fold base KV cache
     uint32_t fold_exact_window  = 256;   // CLR fold-KV: number of most-recent tokens kept exact
     int32_t  fold_rung          = 0;     // CLR fold-KV: 0 = floor, 1 = c3l
+    bool     fold_unfold        = false; // CLR fold-KV: index-triggered unfold (exact needle recall)
+    float    fold_unfold_tau    = 0.52f; // CLR fold-KV: unfold top-1 cosine trigger threshold
+    int32_t  fold_unfold_span   = 16;    // CLR fold-KV: unfold +/- neighbours re-uploaded on a hit
     bool single_turn       = false; // single turn chat conversation
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K

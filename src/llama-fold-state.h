@@ -21,8 +21,32 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
 #include <deque>
 #include <vector>
+
+// minimal IEEE fp32<->fp16 (host-side, ggml-free — this header is standalone).
+// used only for the unfold retained-key store (an approximate cosine index),
+// so subnormal flush / round-toward-zero is harmless.
+static inline uint16_t llama_fold_f32_to_f16(float f) {
+    uint32_t x; std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = (int32_t) ((x >> 23) & 0xffu) - 112;
+    const uint32_t man = x & 0x7fffffu;
+    if (exp <= 0)      { return (uint16_t) sign; }
+    if (exp >= 0x1f)   { return (uint16_t) (sign | 0x7c00u); }
+    return (uint16_t) (sign | ((uint32_t) exp << 10) | (man >> 13));
+}
+static inline float llama_fold_f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1fu;
+    const uint32_t man  = h & 0x3ffu;
+    uint32_t f;
+    if      (exp == 0)    { f = sign; }
+    else if (exp == 0x1f) { f = sign | 0x7f800000u | (man << 13); }
+    else                  { f = sign | ((exp + 112u) << 23) | (man << 13); }
+    float out; std::memcpy(&out, &f, 4); return out;
+}
 
 // one summary bin: monoid moments over a contiguous span of folded tokens
 struct llama_fold_bin {
@@ -55,6 +79,24 @@ struct llama_fold_layer_state {
     uint32_t d    = 0; // head dim
     uint32_t exact_window = 0;
     bool     c3l = false; // track the diagonal 2nd moment
+
+    // ---- unfold retained store (U0) ----------------------------------------
+    // every evicted token's exact CONTENT-FRAME (k, v, pos) is ALSO copied here
+    // (CPU f16 K/V, f32 pos), eviction-ordered (== position-ordered): retained
+    // row i is the i-th evicted token. Additive host-side copy — bins are
+    // unchanged. Feeds the host-side cosine key index (llama_kv_cache_fold).
+    bool retain = false;
+    std::vector<uint16_t> ret_k;   // [M * n_kv * d] f16
+    std::vector<uint16_t> ret_v;   // [M * n_kv * d] f16
+    std::vector<float>    ret_pos; // [M]
+
+    size_t n_retained() const { return ret_pos.size(); }
+
+    // bytes of the retained store (K + V f16, pos f32)
+    size_t retained_bytes() const {
+        return ret_k.size()*sizeof(uint16_t) + ret_v.size()*sizeof(uint16_t)
+             + ret_pos.size()*sizeof(float);
+    }
 
     struct token_entry {
         std::vector<float> k; // [n_kv * d] content-frame key
@@ -99,6 +141,20 @@ struct llama_fold_layer_state {
 
     void evict_oldest() {
         const token_entry & t = ring.front();
+
+        // U0: retain the exact evicted content-frame row (f16 K/V, f32 pos),
+        // eviction-ordered. Additive — the bin fold below is unchanged.
+        if (retain) {
+            const size_t row = (size_t) n_kv * d;
+            const size_t off = ret_pos.size() * row;
+            ret_k.resize(off + row);
+            ret_v.resize(off + row);
+            for (size_t i = 0; i < row; ++i) {
+                ret_k[off + i] = llama_fold_f32_to_f16(t.k[i]);
+                ret_v[off + i] = llama_fold_f32_to_f16(t.v[i]);
+            }
+            ret_pos.push_back((float) t.pos);
+        }
 
         llama_fold_bin b;
         b.level   = 0;
