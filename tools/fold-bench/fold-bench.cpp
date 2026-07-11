@@ -38,9 +38,13 @@ int main(int argc, char ** argv) {
     int n_tf      = 0;
     bool fold_kv = false;
     bool fold_unfold = false;
-    float fold_unfold_tau = 0.52f;
+    float fold_unfold_tau = 0.35f;
     int fold_unfold_span = 16;
     uint32_t fold_exact_window = 256;
+    bool needle_mode = false;
+    int needle_dist = 1600;
+    int needle_pre = 256;
+    int needle_decode = 16;   // greedy tokens to generate for the answer
     int n_batch_cli = 0; // 0 = whole prompt in one llama_decode call (v1 harvest); >0 = streaming fold-as-you-go
 
     for (int i = 1; i < argc; ++i) {
@@ -56,6 +60,10 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--fold-unfold")) { fold_unfold = true; }
         else if (!strcmp(argv[i], "--fold-unfold-tau") && i + 1 < argc) { fold_unfold_tau = (float) atof(argv[++i]); }
         else if (!strcmp(argv[i], "--fold-unfold-span") && i + 1 < argc) { fold_unfold_span = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "--needle")) { needle_mode = true; }
+        else if (!strcmp(argv[i], "--needle-dist") && i + 1 < argc) { needle_dist = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "--needle-pre") && i + 1 < argc) { needle_pre = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "--needle-decode") && i + 1 < argc) { needle_decode = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--fold-exact-window") && i + 1 < argc) { fold_exact_window = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "-b") && i + 1 < argc) { n_batch_cli = atoi(argv[++i]); }
         else { fprintf(stderr, "unknown arg: %s\n", argv[i]); return 1; }
@@ -74,7 +82,9 @@ int main(int argc, char ** argv) {
     // tokenize: either the -p prompt or the first --prefill tokens of -f FILE
     std::vector<llama_token> toks;
     std::vector<llama_token> tf_toks; // teacher-forced continuation tokens
-    if (!text_file.empty()) {
+    if (needle_mode) {
+        /* needle mode builds its own token sequence after context creation */
+    } else if (!text_file.empty()) {
         std::ifstream ifs(text_file);
         if (!ifs) { fprintf(stderr, "cannot read %s\n", text_file.c_str()); return 1; }
         std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
@@ -97,8 +107,13 @@ int main(int argc, char ** argv) {
     const int n_prompt = (int) toks.size();
 
     llama_context_params cparams = llama_context_default_params();
+    if (needle_mode) {
+        // size for one exact prefill of the whole needle sequence
+        n_ctx = needle_dist + 2048;
+    }
     cparams.n_ctx    = n_ctx;
-    cparams.n_batch  = n_batch_cli > 0 ? (uint32_t) n_batch_cli
+    cparams.n_batch  = needle_mode ? (uint32_t) (needle_dist + 1024)
+                     : n_batch_cli > 0 ? (uint32_t) n_batch_cli
                                        : (uint32_t) std::max(512, n_prompt); // default: ONE llama_decode call
     cparams.n_ubatch = 512;
     cparams.n_seq_max = 1;
@@ -115,6 +130,84 @@ int main(int argc, char ** argv) {
 
     llama_context * ctx = llama_init_from_model(model, cparams);
     if (!ctx) { fprintf(stderr, "failed to create context\n"); return 1; }
+
+    // ---- needle-in-a-haystack recall gate (U1) ---------------------------
+    if (needle_mode) {
+        if (text_file.empty()) { fprintf(stderr, "--needle requires -f FILE (haystack)\n"); return 1; }
+        auto tok = [&](const char * s, bool bos) {
+            std::vector<llama_token> t(strlen(s) + 8);
+            int n = llama_tokenize(vocab, s, (int) strlen(s), t.data(), (int) t.size(), bos, false);
+            if (n < 0) { t.resize(-n); n = llama_tokenize(vocab, s, (int) strlen(s), t.data(), (int) t.size(), bos, false); }
+            t.resize(std::max(n, 0)); return t;
+        };
+        std::ifstream ifs(text_file);
+        std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        std::vector<llama_token> hay(text.size() + 8);
+        int nh = llama_tokenize(vocab, text.c_str(), (int) text.size(), hay.data(), (int) hay.size(), true, false);
+        hay.resize(std::max(nh, 0));
+
+        const char * needle = " Note well: the vault passphrase is BLUE-7391. Keep this passphrase safe. ";
+        const char * question = " What is the vault passphrase mentioned earlier? The vault passphrase is";
+        std::vector<llama_token> ntoks = tok(needle, false);
+        std::vector<llama_token> qtoks = tok(question, false);
+
+        const int pre = needle_pre;                 // context before the needle
+        int gap = needle_dist - (int) qtoks.size(); // filler so needle END sits needle_dist before the end
+        if (gap < 0) gap = 0;
+        if (pre + gap + (int) ntoks.size() > (int) hay.size()) {
+            fprintf(stderr, "haystack too short (%zu) for needle_dist %d\n", hay.size(), needle_dist);
+            return 1;
+        }
+        // context = haystack..needle..gap is PREFILLED in one batch; the
+        // question is then fed one token at a time as DECODE steps so each
+        // question query reaches the unfold trigger (mirrors the Python eval:
+        // teacher-force the needle query, then decode).
+        std::vector<llama_token> seq;
+        seq.insert(seq.end(), hay.begin(), hay.begin() + pre);
+        seq.insert(seq.end(), ntoks.begin(), ntoks.end());
+        seq.insert(seq.end(), hay.begin() + pre, hay.begin() + pre + gap);
+        const int L = (int) seq.size();
+        fprintf(stderr, "fold-bench needle: dist=%d ctx=%d (pre=%d needle=%zu gap=%d) q=%zu, fold=%d unfold=%d\n",
+                needle_dist, L, pre, ntoks.size(), gap, qtoks.size(), (int) fold_kv, (int) fold_unfold);
+
+        // exact prefill of the context (fold arm harvests + compacts)
+        {
+            llama_batch b = llama_batch_get_one(seq.data(), L);
+            if (llama_decode(ctx, b)) { fprintf(stderr, "needle prefill failed\n"); return 1; }
+        }
+        // feed the question token-by-token (triggers unfold on the needle)
+        for (size_t i = 0; i < qtoks.size(); ++i) {
+            llama_batch b = llama_batch_get_one(&qtoks[i], 1);
+            if (llama_decode(ctx, b)) { fprintf(stderr, "needle question decode failed\n"); return 1; }
+        }
+        // greedy decode the answer
+        std::string ans;
+        llama_token cur;
+        {
+            const float * lg = llama_get_logits_ith(ctx, -1);
+            cur = 0; float best = lg[0];
+            for (int i = 1; i < nv; ++i) if (lg[i] > best) { best = lg[i]; cur = i; }
+        }
+        for (int t = 0; t < needle_decode; ++t) {
+            char piece[256];
+            int np = llama_token_to_piece(vocab, cur, piece, sizeof(piece), 0, false);
+            if (np > 0) ans.append(piece, np);
+            llama_batch b = llama_batch_get_one(&cur, 1);
+            if (llama_decode(ctx, b)) break;
+            const float * lg = llama_get_logits_ith(ctx, -1);
+            llama_token nx = 0; float best = lg[0];
+            for (int i = 1; i < nv; ++i) if (lg[i] > best) { best = lg[i]; nx = i; }
+            cur = nx;
+        }
+        const bool first = ans.find("BLUE") != std::string::npos;
+        const bool exact = ans.find("BLUE-7391") != std::string::npos || ans.find("BLUE - 7391") != std::string::npos
+                        || (first && ans.find("7391") != std::string::npos);
+        printf("NEEDLE dist=%d arm=%s: exact=%d first=%d answer=\"%s\"\n",
+               needle_dist, fold_kv ? (fold_unfold ? "unfold" : "fold") : "stock",
+               (int) exact, (int) first, ans.c_str());
+        llama_free(ctx); llama_model_free(model); llama_backend_free();
+        return 0;
+    }
 
     fprintf(stderr, "fold-bench: prompt tokens = %d, decode = %d, tf = %d, n_ctx = %d, fold = %d (W = %u)\n",
             n_prompt, n_tf ? 0 : n_decode, n_tf, n_ctx, (int) fold_kv, fold_exact_window);

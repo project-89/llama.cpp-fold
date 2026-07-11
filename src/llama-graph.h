@@ -682,6 +682,15 @@ public:
     };
     std::vector<fold_capture> t_fold_kv;
 
+    // CLR fold-KV unfold (U1): the ROPED query (Qcur_pos, pre-RR) for the
+    // full-attention layers; downloaded host-side and matched against the
+    // retained-key cosine index to trigger index-triggered unfold.
+    struct fold_query {
+        int32_t il;
+        ggml_tensor * q; // [head_dim, n_head, n_tokens] f32
+    };
+    std::vector<fold_query> t_fold_q;
+
     std::map<llama_seq_id, ggml_tensor*> t_sampled_logits;
     std::map<llama_seq_id, ggml_tensor*> t_candidates;
     std::map<llama_seq_id, ggml_tensor*> t_sampled;

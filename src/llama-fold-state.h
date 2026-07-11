@@ -54,6 +54,11 @@ struct llama_fold_bin {
     int64_t mass  = 0;
     double  sum_pos = 0.0;
 
+    // position span covered by this bin (additive under LSM merge — spans are
+    // contiguous). Used by the unfold monoid-subtract to locate a row's bin.
+    double  pos_lo = 0.0;
+    double  pos_hi = 0.0;
+
     std::vector<float> sum_k;  // [n_kv * d]
     std::vector<float> sum_v;  // [n_kv * d]
     std::vector<float> sum_k2; // [n_kv * d] Σ k∘k (c3l rung only, empty otherwise)
@@ -62,6 +67,8 @@ struct llama_fold_bin {
         // assert(level == other.level) — enforced by the caller's LSM loop
         mass    += other.mass;
         sum_pos += other.sum_pos;
+        pos_lo   = std::min(pos_lo, other.pos_lo);
+        pos_hi   = std::max(pos_hi, other.pos_hi);
         for (size_t i = 0; i < sum_k.size(); ++i) {
             sum_k[i] += other.sum_k[i];
             sum_v[i] += other.sum_v[i];
@@ -160,6 +167,8 @@ struct llama_fold_layer_state {
         b.level   = 0;
         b.mass    = 1;
         b.sum_pos = t.pos;
+        b.pos_lo  = t.pos;
+        b.pos_hi  = t.pos;
         b.sum_k   = t.k;
         b.sum_v   = t.v;
         if (c3l) {

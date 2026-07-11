@@ -58,6 +58,7 @@ public:
 
     static constexpr uint32_t FOLD_BINS_MAX   = 24; // popcount bound: supports 2^24 folded tokens
     static constexpr uint32_t FOLD_UNFOLD_CAP = 64; // max exact rows re-uploaded by the unfold controller
+    static constexpr uint32_t FOLD_UNFOLD_SINK_GUARD = 4; // exclude these first (attention-sink) positions from the index
 
     // ring slot policy: token at pos p goes to cell (p mod W)
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const override;
@@ -173,6 +174,17 @@ public:
     // (the graph's Qcur_pos, pre-RR — RR is orthogonal so cosine is invariant).
     unfold_hit unfold_index_top1(int32_t il, const float * q_roped, uint32_t n_head) const;
 
+    //
+    // U1 — one decode step's unfold: score each fold layer's roped query
+    // against its retained-key index; if the best top-1 cosine exceeds tau,
+    // re-upload the matched row +/- span as EXACT rows at their true positions
+    // (BROADCAST to all fold layers — position-aligned), monoid-subtracting
+    // each from its bin so mass is not double-counted; LRU-refold stale rows.
+    // Caller MUST ggml_backend_sched_synchronize first (writes cache rows).
+    // q_roped: per fold-layer [n_head*d] f32 roped query for this step.
+    void fold_unfold_step(const std::map<int32_t, std::vector<float>> & q_roped,
+                          uint32_t n_head, llama_pos q_pos);
+
     // index-correctness self-test (U0 gate b): for a sample of retained rows,
     // query the index with that row's own roped key and confirm it returns
     // rank-1. Also verifies a "deep needle" row (the oldest / farthest-past
@@ -201,6 +213,32 @@ private:
         size_t n = 0;          // rows already roped into kr
     };
     std::map<int32_t, unfold_index_t> unfold_idx;
+
+    // active unfolded rows (cache-global: broadcast keeps them position-aligned
+    // across fold layers). slot u occupies cell W + FOLD_BINS_MAX + u.
+    struct unfold_slot {
+        int64_t   ret_row = -1;   // retained-store row index
+        double    pos     = 0.0;  // true position
+        llama_pos last_used = 0;  // q_pos when last (re)matched
+    };
+    std::vector<unfold_slot> unfold_slots;
+
+    uint64_t unfold_n_fires = 0;
+    uint64_t unfold_n_steps = 0;
+
+    // subtract (sign=-1) or re-add (sign=+1) one row's moments from the bin
+    // whose position span contains pos; marks that bin dirty for re-upload.
+    void unfold_bin_adjust(llama_fold_layer_state & st, const float * k, const float * v,
+                           double pos, double sign);
+
+    // unpack retained row r (content frame f16 -> f32) for layer il
+    void unfold_get_retained(int32_t il, int64_t r, std::vector<float> & k, std::vector<float> & v) const;
+
+    // re-upload dirty bins for all fold layers + refresh the mask snapshot
+    void unfold_flush_bins();
+
+    // refold (re-fold + free) the given slot indices across all layers
+    void unfold_refold_slots(const std::vector<size_t> & slot_idx);
 
     std::map<int32_t, llama_fold_layer_state> fold_layers;
 

@@ -89,6 +89,15 @@ llm_build_gemma4_iswa::llm_build_gemma4_iswa(const llama_model & model, const ll
             Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, freq_factors, n_rot_l, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
                                  ext_factor, attn_factor, beta_fast, beta_slow);
             cb(Qcur, "Qcur_pos", il);
+
+            // CLR fold-KV unfold (U1): capture the roped query (pre-RR — RR is
+            // orthogonal, so cosine is invariant) for the full-attention layers
+            // to trigger the index-triggered unfold host-side.
+            if (cparams.fold_kv && cparams.fold_unfold && !hparams.is_swa(il)) {
+                ggml_set_output(Qcur);
+                ggml_build_forward_expand(gf, Qcur);
+                res->t_fold_q.push_back({ (int32_t) il, Qcur });
+            }
         }
 
         // self-attention

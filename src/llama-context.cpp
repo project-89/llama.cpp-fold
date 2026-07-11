@@ -1819,6 +1819,28 @@ int llama_context::decode(const llama_batch & batch_inp) {
                     kv_fold->fold_commit(cap.il, buf_k.data(), buf_v.data(), ubatch.pos, n_tok, n_head_kv, head_dim);
                 }
                 kv_fold->fold_debug_log();
+
+                // CLR fold-KV unfold (U1): on single-token decode steps, match
+                // this step's roped query against the retained-key index and
+                // re-upload the matched exact rows for the NEXT step's graph
+                // (one-step-delayed trigger — queries persist across the answer
+                // tokens; ttl=32 keeps a fired span alive). Still inside the
+                // sched-synchronized region (THE sync rule) — safe to write
+                // cache rows. Skipped in prefill-harvest (multi-token) ubatches.
+                if (kv_fold->unfold_enabled() && !res->t_fold_q.empty() && ubatch.n_tokens == 1) {
+                    std::map<int32_t, std::vector<float>> q_map;
+                    uint32_t n_head_q = 0;
+                    for (const auto & cap : res->t_fold_q) {
+                        GGML_ASSERT(cap.q->type == GGML_TYPE_F32 && ggml_is_contiguous(cap.q));
+                        const uint32_t d_q  = (uint32_t) cap.q->ne[0];
+                        n_head_q            = (uint32_t) cap.q->ne[1];
+                        auto & buf = q_map[cap.il];
+                        buf.resize(ggml_nelements(cap.q));
+                        ggml_backend_tensor_get(cap.q, buf.data(), 0, ggml_nbytes(cap.q));
+                        GGML_UNUSED(d_q);
+                    }
+                    kv_fold->fold_unfold_step(q_map, n_head_q, ubatch.pos[0]);
+                }
             }
         }
 
@@ -3023,7 +3045,7 @@ llama_context_params llama_context_default_params() {
         /*.clr_n_layer_draft           =*/ 0,
         /*.fold_exact_window           =*/ 256,
         /*.fold_rung                   =*/ 0,
-        /*.fold_unfold_tau             =*/ 0.52f,
+        /*.fold_unfold_tau             =*/ 0.35f,
         /*.fold_unfold_span            =*/ 16,
         /*.fold_kv                     =*/ false,
         /*.fold_unfold                 =*/ false,
