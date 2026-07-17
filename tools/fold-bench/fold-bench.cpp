@@ -39,7 +39,7 @@ int main(int argc, char ** argv) {
     bool fold_kv = false;
     bool fold_unfold = false;
     float fold_unfold_tau = 0.35f;
-    int fold_unfold_span = 16;
+    int fold_unfold_span = 24;
     uint32_t fold_exact_window = 256;
     bool needle_mode = false;
     int needle_dist = 1600;

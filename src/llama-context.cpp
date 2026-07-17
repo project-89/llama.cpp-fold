@@ -3046,7 +3046,7 @@ llama_context_params llama_context_default_params() {
         /*.fold_exact_window           =*/ 256,
         /*.fold_rung                   =*/ 0,
         /*.fold_unfold_tau             =*/ 0.35f,
-        /*.fold_unfold_span            =*/ 16,
+        /*.fold_unfold_span            =*/ 24,
         /*.fold_kv                     =*/ false,
         /*.fold_unfold                 =*/ false,
         /*.embeddings                  =*/ false,

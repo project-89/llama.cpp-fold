@@ -226,6 +226,12 @@ private:
     uint64_t unfold_n_fires = 0;
     uint64_t unfold_n_steps = 0;
 
+    // U2a: index-scoring latency accounting (LLAMA_FOLD_UNFOLD_TIMING)
+    double   unfold_score_ms_total = 0.0;
+    double   unfold_sync_ms_total  = 0.0;
+    double   unfold_fire_ms_total  = 0.0;
+    uint64_t unfold_score_calls    = 0;
+
     // subtract (sign=-1) or re-add (sign=+1) one row's moments from the bin
     // whose position span contains pos; marks that bin dirty for re-upload.
     void unfold_bin_adjust(llama_fold_layer_state & st, const float * k, const float * v,
@@ -236,6 +242,11 @@ private:
 
     // re-upload dirty bins for all fold layers + refresh the mask snapshot
     void unfold_flush_bins();
+
+    // U2b: suppress (log-mass -> -inf) any bin that currently has an exact row
+    // unfolded from it — removes the residual-bin softmax competition on the
+    // hardest recall tokens. Re-applied at every bin_log_mass finalize site.
+    void apply_bin_suppression();
 
     // refold (re-fold + free) the given slot indices across all layers
     void unfold_refold_slots(const std::vector<size_t> & slot_idx);

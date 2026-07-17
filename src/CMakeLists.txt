@@ -164,6 +164,16 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 target_link_libraries(llama PUBLIC ggml)
 
+# fold-kv unfold: Accelerate/BLAS for the retained-key top-1 GEMM (kills the
+# O(M) scalar cosine scan per decode step). Guarded — scalar fallback otherwise.
+if (APPLE)
+    find_library(FOLD_ACCELERATE_FRAMEWORK Accelerate)
+    if (FOLD_ACCELERATE_FRAMEWORK)
+        target_link_libraries   (llama PRIVATE ${FOLD_ACCELERATE_FRAMEWORK})
+        target_compile_definitions(llama PRIVATE LLAMA_FOLD_ACCELERATE)
+    endif()
+endif()
+
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)

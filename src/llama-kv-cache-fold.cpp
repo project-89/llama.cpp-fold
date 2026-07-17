@@ -3,9 +3,14 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+
+#ifdef LLAMA_FOLD_ACCELERATE
+#include <Accelerate/Accelerate.h>
+#endif
 
 llama_kv_cache_fold::llama_kv_cache_fold(
         const llama_model & model,
@@ -348,6 +353,7 @@ void llama_kv_cache_fold::fold_pre_ubatch(const llama_ubatch & ubatch) {
     for (size_t b = 0; b < n_bins; ++b) {
         bin_log_mass[b] = logf((float) st0.bins[b].mass);
     }
+    apply_bin_suppression();
 }
 
 //
@@ -454,6 +460,7 @@ void llama_kv_cache_fold::fold_compact() {
         cells.seq_add(cell, 0);
         bin_log_mass[b] = logf((float) st0.bins[b].mass);
     }
+    apply_bin_suppression();
 
     bins_in_cells = n_bins;
 
@@ -860,6 +867,38 @@ void llama_kv_cache_fold::unfold_flush_bins() {
         const int64_t m = st0.bins[b].mass;
         bin_log_mass[b] = m > 0 ? logf((float) m) : -INFINITY;
     }
+
+    apply_bin_suppression();
+}
+
+// U2b (exact-digit fidelity): while a bin has ANY exact row currently unfolded
+// into the cache, the bin's residual mean still attracts softmax mass and
+// competes with the restored row on the hardest (last-digit) token. Suppress
+// the whole matched bin (uploaded log-mass -> -inf, fully excluded) for the
+// TTL the row is live; it is restored automatically on refold (re-add
+// resurrects the mass and the next recompute clears the suppression). Applied
+// at EVERY bin_log_mass finalize site (a plain eviction step recomputes the
+// snapshot and would otherwise un-suppress). Gated: default ON, disable with
+// LLAMA_FOLD_UNFOLD_NO_BINSUPPRESS=1 for A/B.
+void llama_kv_cache_fold::apply_bin_suppression() {
+    static const bool no_binsuppress = std::getenv("LLAMA_FOLD_UNFOLD_NO_BINSUPPRESS") != nullptr;
+    if (no_binsuppress || !fold_unfold || fold_layers.empty()) {
+        return;
+    }
+    const auto & st0 = fold_layers.begin()->second;
+    const size_t n_bins = bin_log_mass.size();
+    for (const auto & slot : unfold_slots) {
+        if (slot.ret_row < 0) {
+            continue;
+        }
+        for (size_t b = 0; b < n_bins; ++b) {
+            if (st0.bins[b].mass > 0 &&
+                st0.bins[b].pos_lo - 0.25 <= slot.pos && slot.pos <= st0.bins[b].pos_hi + 0.25) {
+                bin_log_mass[b] = -INFINITY;
+                break;
+            }
+        }
+    }
 }
 
 void llama_kv_cache_fold::unfold_refold_slots(const std::vector<size_t> & slot_idx) {
@@ -895,9 +934,14 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
     }
     unfold_n_steps++;
 
+    static const bool dbg_timing = std::getenv("LLAMA_FOLD_UNFOLD_TIMING") != nullptr;
+    const auto t_step0 = std::chrono::steady_clock::now();
+
     unfold_index_sync();
+    const auto t_sync1 = std::chrono::steady_clock::now();
 
     // 1) best top-1 cosine over all fold layers (broadcast fire decision)
+    const auto t_score0 = t_sync1;
     unfold_hit best; int32_t best_il = -1;
     for (const auto & [il, q] : q_roped) {
         if (unfold_idx.find(il) == unfold_idx.end() || q.empty()) {
@@ -907,6 +951,20 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
         if (h.score > best.score) {
             best = h;
             best_il = il;
+        }
+    }
+    if (dbg_timing) {
+        const auto now = std::chrono::steady_clock::now();
+        unfold_sync_ms_total  += std::chrono::duration<double, std::milli>(t_sync1 - t_step0).count();
+        unfold_score_ms_total += std::chrono::duration<double, std::milli>(now - t_score0).count();
+        unfold_score_calls++;
+        if (unfold_score_calls % 64 == 0) {
+            LLAMA_LOG_INFO("fold-kv: UNFOLD timing: sync %.3f + score %.3f ms/step, fire %.3f ms/fire (M=%zu, %llu steps, %llu fires)\n",
+                    unfold_sync_ms_total  / (double) unfold_score_calls,
+                    unfold_score_ms_total / (double) unfold_score_calls,
+                    unfold_n_fires ? unfold_fire_ms_total / (double) unfold_n_fires : 0.0,
+                    unfold_retained_rows(), (unsigned long long) unfold_score_calls,
+                    (unsigned long long) unfold_n_fires);
         }
     }
 
@@ -935,6 +993,7 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
 
     // 3) FIRE: unfold the matched row +/- span, broadcast to all fold layers
     unfold_n_fires++;
+    const auto t_fire0 = std::chrono::steady_clock::now();
     const auto & st0  = fold_layers.begin()->second;
     const int64_t M   = (int64_t) st0.n_retained();
     const int64_t lo  = std::max<int64_t>(0, best.row - fold_unfold_span);
@@ -1010,6 +1069,10 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
     }
 
     unfold_flush_bins();
+    if (dbg_timing) {
+        unfold_fire_ms_total += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_fire0).count();
+    }
 
     if (dbg) {
         size_t active = 0;
@@ -1187,11 +1250,49 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
         for (uint32_t c = 0; c < d; ++c) o[c] = s[c]*inv;
     }
 
-    // brute-force cosine: head h scored against kv head (h / n_groups).
+    // cosine top-1: head h is scored against kv head (h / n_groups). Both the
+    // query heads (qh) and the retained keys (idx.kr, per-kv-head) are already
+    // L2-normalized, so the dot product IS the cosine.
     // attention-sink positions (the first few tokens) carry an anomalous,
     // query-independent key direction that dominates cosine without any
     // content routing — exclude them as unfold candidates (documented
     // deviation; the E2B reference did not need this, the 26B does).
+
+#ifdef LLAMA_FOLD_ACCELERATE
+    static const bool force_scalar = std::getenv("LLAMA_FOLD_UNFOLD_SCALAR") != nullptr;
+    if (!force_scalar) {
+    // U2a: ONE BLAS GEMM per kv head replaces the O(M * n_head * d) scalar
+    // scan. For kv head g, Kg is the [M x d] sub-block of the retained-key
+    // matrix (row stride = row = n_kv*d, column offset g*d) and Qg is the
+    // [n_groups x d] block of query heads that map to g (heads g*n_groups ..
+    // (g+1)*n_groups, contiguous in qh). scores = Kg @ Qg^T is [M x n_groups];
+    // the global argmax over (g, i, local head) is the top-1.
+    std::vector<float> scores((size_t) M * n_groups);
+    for (uint32_t g = 0; g < st.n_kv; ++g) {
+        const float * A = idx.kr.data() + (size_t) g*d;          // M x d,        lda = row
+        const float * B = qh.data() + (size_t) g*n_groups*d;     // n_groups x d, ldb = d
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                    (int) M, (int) n_groups, (int) d,
+                    1.0f, A, (int) row, B, (int) d,
+                    0.0f, scores.data(), (int) n_groups);
+        for (size_t i = 0; i < M; ++i) {
+            if (st.ret_pos[i] < (float) FOLD_UNFOLD_SINK_GUARD) {
+                continue;
+            }
+            const float * srow = scores.data() + i*n_groups;
+            for (uint32_t hh = 0; hh < n_groups; ++hh) {
+                if (srow[hh] > hit.score) {
+                    hit.score = srow[hh];
+                    hit.row   = (int64_t) i;
+                    hit.pos   = (double) st.ret_pos[i];
+                }
+            }
+        }
+    }
+    return hit;
+    }
+#endif
+    // scalar fallback (non-Accelerate builds, or LLAMA_FOLD_UNFOLD_SCALAR=1)
     for (size_t i = 0; i < M; ++i) {
         if (st.ret_pos[i] < (float) FOLD_UNFOLD_SINK_GUARD) {
             continue;

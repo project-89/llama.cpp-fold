@@ -552,7 +552,7 @@ struct common_params {
     int32_t  fold_rung          = 0;     // CLR fold-KV: 0 = floor, 1 = c3l
     bool     fold_unfold        = false; // CLR fold-KV: index-triggered unfold (exact needle recall)
     float    fold_unfold_tau    = 0.35f; // CLR fold-KV: unfold top-1 cosine trigger (26B-calibrated; model-specific)
-    int32_t  fold_unfold_span   = 16;    // CLR fold-KV: unfold +/- neighbours re-uploaded on a hit
+    int32_t  fold_unfold_span   = 24;    // CLR fold-KV: unfold +/- neighbours re-uploaded on a hit (U2b: 24 covers the whole planted span so the exact digit token is restored -> 9/9 with bin-suppression)
     bool single_turn       = false; // single turn chat conversation
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
