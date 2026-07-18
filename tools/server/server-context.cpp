@@ -1834,6 +1834,14 @@ private:
                         break;
                     }
 
+                    if (params_base.fold_kv_enabled) {
+                        // fold-KV state is host-side and does not support state_write/state_read
+                        // (llama_state_seq_save_file would abort inside llama_kv_cache_fold::state_write).
+                        // Decline gracefully instead of aborting the whole server.
+                        send_error(task, "slot save is not supported with --fold-kv (fold state is host-side)", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+
                     const int id_slot = task.slot_action.id_slot;
                     server_slot * slot = get_slot_by_id(id_slot);
                     if (slot == nullptr) {
@@ -1872,6 +1880,13 @@ private:
             case SERVER_TASK_TYPE_SLOT_RESTORE:
                 {
                     if (!check_no_mtmd(task.id)) break;
+
+                    if (params_base.fold_kv_enabled) {
+                        // see SERVER_TASK_TYPE_SLOT_SAVE above: fold state is not serializable.
+                        send_error(task, "slot restore is not supported with --fold-kv (fold state is host-side)", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+
                     const int id_slot = task.slot_action.id_slot;
                     server_slot * slot = get_slot_by_id(id_slot);
                     if (slot == nullptr) {
