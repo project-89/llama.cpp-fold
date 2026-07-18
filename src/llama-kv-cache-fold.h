@@ -57,7 +57,12 @@ public:
     //
 
     static constexpr uint32_t FOLD_BINS_MAX   = 24; // popcount bound: supports 2^24 folded tokens
-    static constexpr uint32_t FOLD_UNFOLD_CAP = 64; // max exact rows re-uploaded by the unfold controller
+    // C4-MN fix (2026-07-18): was 64 -- barely more than ONE fire's span width
+    // (2*span+1 = 49 @ span=24), so a second competing needle's fire evicted
+    // almost the entire first needle's span. Raised to fit FOLD_UNFOLD_TOPK
+    // concurrent spans with headroom (see fold_unfold_step top-K firing).
+    static constexpr uint32_t FOLD_UNFOLD_CAP  = 192; // max exact rows re-uploaded by the unfold controller
+    static constexpr uint32_t FOLD_UNFOLD_TOPK = 3;   // concurrent distinct-span triggers per decode step (was top-1)
     static constexpr uint32_t FOLD_UNFOLD_SINK_GUARD = 4; // exclude these first (attention-sink) positions from the index
 
     // ring slot policy: token at pos p goes to cell (p mod W)
@@ -172,7 +177,12 @@ public:
     // top-1 cosine of one full-attention layer's roped query against layer il's
     // retained roped keys (per kv head, GQA-grouped). q_roped: [n_head*d] f32
     // (the graph's Qcur_pos, pre-RR — RR is orthogonal so cosine is invariant).
-    unfold_hit unfold_index_top1(int32_t il, const float * q_roped, uint32_t n_head) const;
+    // excl_pos: rows within +/-fold_unfold_span of any of these true positions
+    // are skipped (used to find the top-K *distinct* spans, one call per rank,
+    // rather than K near-duplicate hits inside the same already-claimed span —
+    // C4-MN fix, see fold_unfold_step).
+    unfold_hit unfold_index_top1(int32_t il, const float * q_roped, uint32_t n_head,
+                                  const std::vector<double> & excl_pos = {}) const;
 
     //
     // U1 — one decode step's unfold: score each fold layer's roped query

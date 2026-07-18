@@ -1026,19 +1026,40 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
     unfold_index_sync();
     const auto t_sync1 = std::chrono::steady_clock::now();
 
-    // 1) best top-1 cosine over all fold layers (broadcast fire decision)
+    // 1) top-K cosine over all fold layers (broadcast fire decision).
+    // C4-MN fix (2026-07-18): this WAS top-1 only — a single simultaneous
+    // trigger slot. With k>=2 competing needle-like facts in context, the
+    // per-step global argmax could jump between candidates across decode
+    // steps (each switch evicting the PRIOR candidate's whole span, since
+    // span width ~= half the old cap), so no single needle stayed resident
+    // long enough for its answer to fully decode. Now collect up to
+    // FOLD_UNFOLD_TOPK mutually-non-overlapping hits (rank 2+ query the
+    // index again excluding already-claimed spans) and fire all of them.
     const auto t_score0 = t_sync1;
-    unfold_hit best; int32_t best_il = -1;
-    for (const auto & [il, q] : q_roped) {
-        if (unfold_idx.find(il) == unfold_idx.end() || q.empty()) {
-            continue;
+    std::vector<unfold_hit> hits;
+    std::vector<int32_t>    hit_il;
+    std::vector<double>     excl_pos;
+    for (uint32_t rank = 0; rank < FOLD_UNFOLD_TOPK; ++rank) {
+        unfold_hit best; int32_t best_il = -1;
+        for (const auto & [il, q] : q_roped) {
+            if (unfold_idx.find(il) == unfold_idx.end() || q.empty()) {
+                continue;
+            }
+            unfold_hit h = unfold_index_top1(il, q.data(), n_head, excl_pos);
+            if (h.score > best.score) {
+                best = h;
+                best_il = il;
+            }
         }
-        unfold_hit h = unfold_index_top1(il, q.data(), n_head);
-        if (h.score > best.score) {
-            best = h;
-            best_il = il;
+        if (best_il < 0 || best.score <= fold_unfold_tau || best.row < 0) {
+            break;
         }
+        hits.push_back(best);
+        hit_il.push_back(best_il);
+        excl_pos.push_back(best.pos);
     }
+    unfold_hit best     = hits.empty() ? unfold_hit{} : hits[0];
+    int32_t    best_il  = hits.empty() ? -1 : hit_il[0];
     if (dbg_timing) {
         const auto now = std::chrono::steady_clock::now();
         unfold_sync_ms_total  += std::chrono::duration<double, std::milli>(t_sync1 - t_step0).count();
@@ -1077,8 +1098,9 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
     static const bool dbg = std::getenv("LLAMA_FOLD_DEBUG") != nullptr;
     static const bool dbg_score = std::getenv("LLAMA_FOLD_UNFOLD_SCORES") != nullptr;
     if (dbg_score && best_il >= 0) {
-        LLAMA_LOG_INFO("fold-kv: unfold score @ q_pos %d: best %.4f (layer %d, row %lld pos %.0f)\n",
-                (int) q_pos, (double) best.score, best_il, (long long) best.row, best.pos);
+        LLAMA_LOG_INFO("fold-kv: unfold score @ q_pos %d: best %.4f (layer %d, row %lld pos %.0f), %zu/%u hits\n",
+                (int) q_pos, (double) best.score, best_il, (long long) best.row, best.pos,
+                hits.size(), FOLD_UNFOLD_TOPK);
     }
 
     // 2) LRU refold: slots not re-matched for > ttl steps
@@ -1093,24 +1115,26 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
         unfold_refold_slots(stale);
     }
 
-    if (best_il < 0 || best.score <= fold_unfold_tau || best.row < 0) {
+    if (hits.empty()) {
         return; // no fire this step
     }
 
-    // 3) FIRE: unfold the matched row +/- span, broadcast to all fold layers
+    // 3) FIRE: unfold every hit's matched row +/- span, broadcast to all fold
+    // layers. All K hits are batched into ONE new_rows collection / ONE
+    // eviction pass (same batching rationale as before, now over multiple
+    // spans instead of one) so K simultaneous needles' spans are admitted
+    // together rather than each evicting the previous one.
     unfold_n_fires++;
     const auto t_fire0 = std::chrono::steady_clock::now();
     const auto & st0  = fold_layers.begin()->second;
     const int64_t M   = (int64_t) st0.n_retained();
-    const int64_t lo  = std::max<int64_t>(0, best.row - fold_unfold_span);
-    const int64_t hi  = std::min<int64_t>(M, best.row + fold_unfold_span + 1);
 
     auto & cells = v_cells[0];
     std::vector<float> k, v;
     int n_new = 0;
 
-    // Pass A: which candidate rows in the span are genuinely new (not
-    // already unfolded)? (measured root cause of the fire-path cost: the
+    // Pass A: which candidate rows across ALL hit spans are genuinely new
+    // (not already unfolded)? (measured root cause of the fire-path cost: the
     // ORIGINAL code evicted+reuploaded one slot at a time inline, so each
     // new row that needed room called unfold_refold_slots({one}) -> its own
     // unfold_flush_bins() — up to ~37 extra full bin-flush passes per single
@@ -1121,7 +1145,10 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
     // unfold_flush_bins() runs once per fire (evictions) + once at the end
     // (new uploads), not once per row.
     std::vector<int64_t> new_rows;
-    new_rows.reserve((size_t) (hi - lo));
+    new_rows.reserve((size_t) fold_unfold_span * 2 * hits.size());
+    for (const auto & h : hits) {
+    const int64_t lo  = std::max<int64_t>(0, h.row - fold_unfold_span);
+    const int64_t hi  = std::min<int64_t>(M, h.row + fold_unfold_span + 1);
     for (int64_t r = lo; r < hi; ++r) {
         const double pos = (double) st0.ret_pos[r];
         bool present = false;
@@ -1136,6 +1163,7 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
             new_rows.push_back(r);
         }
     }
+    } // for h : hits
 
     if (!new_rows.empty()) {
         // Pass B: gather slots for all new rows in one shot — reuse free
@@ -1240,9 +1268,9 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
     if (dbg) {
         size_t active = 0;
         for (const auto & s : unfold_slots) active += (s.ret_row >= 0);
-        LLAMA_LOG_INFO("fold-kv: UNFOLD fire @ q_pos %d: layer %d, score %.4f, row %lld (pos %.0f), span [%lld,%lld), new = %d, active = %zu\n",
-                (int) q_pos, best_il, (double) best.score, (long long) best.row, best.pos,
-                (long long) lo, (long long) hi, n_new, active);
+        LLAMA_LOG_INFO("fold-kv: UNFOLD fire @ q_pos %d: %zu hits (best layer %d, score %.4f, row %lld pos %.0f), span_w=%d, new = %d, active = %zu\n",
+                (int) q_pos, hits.size(), best_il, (double) best.score, (long long) best.row, best.pos,
+                2 * fold_unfold_span + 1, n_new, active);
     }
 }
 
@@ -1382,7 +1410,8 @@ double llama_kv_cache_fold::unfold_index_selftest(int32_t il) const {
 }
 
 llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
-        int32_t il, const float * q_roped, uint32_t n_head) const {
+        int32_t il, const float * q_roped, uint32_t n_head,
+        const std::vector<double> & excl_pos) const {
     unfold_hit hit;
 
     auto its = fold_layers.find(il);
@@ -1401,6 +1430,20 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
     }
     GGML_ASSERT(n_head % st.n_kv == 0);
     const uint32_t n_groups = n_head / st.n_kv;
+
+    // C4-MN fix: skip rows already claimed by a higher-ranked hit this step
+    // (within +/-fold_unfold_span of an excluded position) so a second/third
+    // top-K pass finds a genuinely DIFFERENT needle's span instead of another
+    // row inside the one already selected.
+    const double excl_radius = (double) fold_unfold_span + 0.5;
+    auto is_excluded = [&](float p) {
+        for (double ep : excl_pos) {
+            if (std::abs((double) p - ep) <= excl_radius) {
+                return true;
+            }
+        }
+        return false;
+    };
 
     // L2-normalize the query heads once
     std::vector<float> qh((size_t) n_head*d);
@@ -1439,7 +1482,7 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
                     1.0f, A, (int) row, B, (int) d,
                     0.0f, scores.data(), (int) n_groups);
         for (size_t i = 0; i < M; ++i) {
-            if (st.ret_pos[i] < (float) FOLD_UNFOLD_SINK_GUARD) {
+            if (st.ret_pos[i] < (float) FOLD_UNFOLD_SINK_GUARD || is_excluded(st.ret_pos[i])) {
                 continue;
             }
             const float * srow = scores.data() + i*n_groups;
@@ -1457,7 +1500,7 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
 #endif
     // scalar fallback (non-Accelerate builds, or LLAMA_FOLD_UNFOLD_SCALAR=1)
     for (size_t i = 0; i < M; ++i) {
-        if (st.ret_pos[i] < (float) FOLD_UNFOLD_SINK_GUARD) {
+        if (st.ret_pos[i] < (float) FOLD_UNFOLD_SINK_GUARD || is_excluded(st.ret_pos[i])) {
             continue;
         }
         const float * krow = idx.kr.data() + i*row;
