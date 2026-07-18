@@ -232,6 +232,48 @@ private:
     double   unfold_fire_ms_total  = 0.0;
     uint64_t unfold_score_calls    = 0;
 
+    // U3 diagnostic: fire-path sub-stage breakdown (LLAMA_FOLD_UNFOLD_TIMING)
+    double   unfold_fire_getret_ms_total  = 0.0; // unpack (dequant) retained row
+    double   unfold_fire_rr_ms_total      = 0.0; // memo lookup/fill: rope + RR block rotation on miss (K+V)
+    double   unfold_fire_upload_ms_total  = 0.0; // quantize + tensor_set (K+V)
+    double   unfold_fire_binadj_ms_total  = 0.0; // bin monoid subtract
+    double   unfold_fire_flush_ms_total   = 0.0; // unfold_flush_bins() at end of fire
+    uint64_t unfold_fire_rows_total       = 0;   // (layer, row) upload count (n_new * n_layers)
+    uint64_t unfold_fire_rows_memo_hit    = 0;   // U3: served from the roped+RR memo (no recompute)
+
+    // U3 diagnostic: unfold_flush_bins() is called once per EVICTION (not
+    // just once per fire event) whenever the active-slot pool (FOLD_UNFOLD_CAP)
+    // is full and a new row needs a slot — this global counter/timer covers
+    // every call site (fire-loop eviction, TTL refold, end-of-fire flush).
+    double   unfold_flush_all_ms_total = 0.0;
+    uint64_t unfold_flush_all_calls    = 0;
+    uint64_t unfold_evict_calls        = 0; // unfold_refold_slots() invocations (any reason)
+
+    // U3 — fire-path memoization: cache the prepared (roped, RR'd) row bytes
+    // per (layer, retained-row) so a row that fires again after being
+    // TTL-evicted skips rope+RR recompute (upload becomes tensor_set-only,
+    // ~0.6 ms measured). Bounded LRU (size cap below); invalidated whenever
+    // the retained store is compacted/rewritten (fold_compact, clear).
+    static constexpr size_t FOLD_MEMO_CAP = 256;
+    struct unfold_memo_entry {
+        int64_t   ret_row = -1; // retained-store row index this entry caches (-1 = empty)
+        uint64_t  epoch   = 0;  // retained-store epoch this was computed against (invalidated on compaction)
+        std::vector<float> k_out; // roped + RR'd K row, ready for upload_k_row
+        std::vector<float> v_out; // RR'd V row, ready for upload_v_row
+        uint64_t  lru_stamp = 0;
+    };
+    // per fold layer: map ret_row -> slot index into a fixed-capacity LRU vector
+    std::map<int32_t, std::vector<unfold_memo_entry>> unfold_memo;
+    std::map<int32_t, std::map<int64_t, size_t>>      unfold_memo_index; // ret_row -> slot
+    uint64_t unfold_memo_clock  = 0; // monotonic LRU stamp
+    uint64_t unfold_store_epoch = 0; // bumped whenever the retained store is invalidated
+
+    // look up / insert the memoized roped+RR'd row for (il, r); computes and
+    // inserts on miss. Returns pointers valid until the next memo mutation.
+    void unfold_memo_get(int32_t il, llama_fold_layer_state & st, int64_t r, double pos,
+                         const float * k_raw, const float * v_raw,
+                         const float ** k_out, const float ** v_out);
+
     // subtract (sign=-1) or re-add (sign=+1) one row's moments from the bin
     // whose position span contains pos; marks that bin dirty for re-upload.
     void unfold_bin_adjust(llama_fold_layer_state & st, const float * k, const float * v,
