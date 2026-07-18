@@ -821,7 +821,11 @@ private:
             batch = llama_batch_init(std::max(n_batch, params_base.n_parallel), 0, 1);
         }
 
-        if (params_base.cache_ram_mib != 0) {
+        if (params_base.fold_kv_enabled && params_base.cache_ram_mib != 0) {
+            // fold-KV state is host-side and does not support state_write/state_read;
+            // the prompt cache would abort on prompt_save. Disable it under fold.
+            SRV_WRN("%s", "prompt cache disabled: not supported with --fold-kv (fold state is host-side)\n");
+        } else if (params_base.cache_ram_mib != 0) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_WRN("prompt cache is enabled, size limit: %s\n", "no limit");
             } else {
