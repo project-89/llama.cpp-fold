@@ -22,6 +22,8 @@ namespace console {
     void cleanup();
     void set_display(display_type display);
     bool readline(std::string & line, bool multiline_input);
+    // true once the input stream reached end-of-file (Ctrl+D / piped EOF)
+    bool eof();
 
     using completion_callback = std::function<std::vector<std::pair<std::string, size_t>>(std::string_view, size_t)>;
     void set_completion_callback(completion_callback cb);

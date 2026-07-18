@@ -82,6 +82,10 @@ namespace console {
 
     static completion_callback completion_cb = nullptr;
 
+    // set true when readline hit end-of-stream (Ctrl+D / piped EOF); lets the
+    // interactive loop break instead of spinning on empty reads.
+    static bool input_eof = false;
+
     //
     // Init and cleanup
     //
@@ -810,6 +814,7 @@ namespace console {
 
             if (input_char == (char32_t) WEOF || input_char == 0x04 /* Ctrl+D */) {
                 end_of_stream = true;
+                input_eof = true;
                 break;
             }
 
@@ -1048,6 +1053,7 @@ namespace console {
         if (!std::getline(std::wcin, wline)) {
             // Input stream is bad or EOF received
             line.clear();
+            input_eof = true;
             GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
             return false;
         }
@@ -1059,6 +1065,7 @@ namespace console {
         if (!std::getline(std::cin, line)) {
             // Input stream is bad or EOF received
             line.clear();
+            input_eof = true;
             return false;
         }
 #endif
@@ -1084,6 +1091,10 @@ namespace console {
             return readline_simple(line, multiline_input);
         }
         return readline_advanced(line, multiline_input);
+    }
+
+    bool eof() {
+        return input_eof;
     }
 
     void set_completion_callback(completion_callback cb) {

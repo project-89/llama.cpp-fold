@@ -499,6 +499,16 @@ int main(int argc, char ** argv) {
                 another_line = console::readline(line, params.multiline_input);
                 buffer += line;
             } while (another_line);
+            // piped/redirected stdin reaching EOF (or Ctrl+D on a tty) must exit
+            // the loop rather than spin on empty reads.
+            if (console::eof()) {
+                // process one final non-empty buffer (e.g. a prompt with no
+                // trailing newline) before exiting; otherwise stop now.
+                if (buffer.empty() || buffer == "\n") {
+                    break;
+                }
+                params.single_turn = true; // consume this buffer, then exit
+            }
         } else {
             // process input prompt from args
             for (auto & fname : params.image) {
