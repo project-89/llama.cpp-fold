@@ -64,6 +64,16 @@ public:
     static constexpr uint32_t FOLD_UNFOLD_CAP  = 192; // max exact rows re-uploaded by the unfold controller
     static constexpr uint32_t FOLD_UNFOLD_TOPK = 3;   // concurrent distinct-span triggers per decode step (was top-1)
     static constexpr uint32_t FOLD_UNFOLD_SINK_GUARD = 4; // exclude these first (attention-sink) positions from the index
+    // C4 prompt-side-trigger fix (2026-07-18): during prefill, score the last
+    // this-many positions of the CURRENT llama_decode() call's prompt (the
+    // question typically ends it) against the retained-key index and fire
+    // matched spans BEFORE generation starts -- closes the one-step-delayed
+    // decode-side trigger's structural gap (mechanism #2, see
+    // coherence-lattice-compression/docs/FOLD_MULTINEEDLE_FIX_2026-07-18.md
+    // and FOLD_PROMPTSIDE_TRIGGER_2026-07-18.md) for the first answer
+    // token(s). Bounds the O(tail * TOPK * n_fold_layers) prefill scoring
+    // cost this adds. LLAMA_FOLD_UNFOLD_NO_PROMPTSIDE=1 disables (A/B).
+    static constexpr uint32_t FOLD_UNFOLD_PROMPT_TAIL = 32;
 
     // ring slot policy: token at pos p goes to cell (p mod W)
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const override;
@@ -167,6 +177,7 @@ public:
         float   score = -1.0f; // best top-1 cosine over all (head, retained row)
         int64_t row   = -1;    // best retained-row index (eviction order)
         double  pos   = -1.0;  // its true position
+        int32_t il    = -1;    // which fold layer produced this hit (diagnostic only)
     };
 
     // refresh the per-layer roped+normalized retained-key matrices from the
@@ -194,6 +205,28 @@ public:
     // q_roped: per fold-layer [n_head*d] f32 roped query for this step.
     void fold_unfold_step(const std::map<int32_t, std::vector<float>> & q_roped,
                           uint32_t n_head, llama_pos q_pos);
+
+    // C4 prompt-side trigger (2026-07-18): score MANY tail-position queries
+    // collected during a prefill ubatch's capture (one q_roped map per scored
+    // position, as fold_unfold_step's q_roped) TOGETHER against the
+    // retained-key index, and fire only the (up to FOLD_UNFOLD_TOPK) best
+    // DISTINCT spans across the WHOLE tail -- not per-position. Scoring each
+    // tail position independently and firing its own top-K would let up to
+    // tail.size() * FOLD_UNFOLD_TOPK distinct candidate spans compete for the
+    // FOLD_UNFOLD_CAP slots per prefill (churn far beyond a single decode
+    // step); collapsing to one global top-K search over the whole tail keeps
+    // the newly-introduced working set within the same budget as one
+    // decode-step trigger. `tail` entries are (q_pos, q_roped) in the order
+    // they occurred; the LAST entry's q_pos is used as "now" for TTL/
+    // last_used bookkeeping on every hit fired (all tail positions are
+    // effectively simultaneous from the read side -- generation has not
+    // started yet). Caller MUST ggml_backend_sched_synchronize first (writes
+    // cache rows); in practice this runs right after fold_compact(), in the
+    // same synchronized region (see llama-context.cpp) -- NOT mid-stock-mode
+    // (the transient stock-placement cells alias the unfold-slot cell range).
+    void fold_unfold_prompt_tail(
+            const std::vector<std::pair<llama_pos, std::map<int32_t, std::vector<float>>>> & tail,
+            uint32_t n_head);
 
     // index-correctness self-test (U0 gate b): for a sample of retained rows,
     // query the index with that row's own roped key and confirm it returns
@@ -302,6 +335,19 @@ private:
 
     // refold (re-fold + free) the given slot indices across all layers
     void unfold_refold_slots(const std::vector<size_t> & slot_idx);
+
+    // shared TTL-staleness pass: refold any active unfold slot untouched for
+    // more than `ttl` steps relative to q_pos ("now"). Factored out of
+    // fold_unfold_step so fold_unfold_prompt_tail can reuse the identical
+    // policy.
+    void unfold_ttl_refold(llama_pos q_pos);
+
+    // shared FIRE step: unfold every hit's matched row +/- span (broadcast to
+    // all fold layers), batched into ONE eviction/upload pass regardless of
+    // how many hits. Factored out of fold_unfold_step (the "3) FIRE" block)
+    // so fold_unfold_prompt_tail can fire its own (<= FOLD_UNFOLD_TOPK) hits
+    // through the identical, already-verified batching/memoization path.
+    void unfold_fire_hits(const std::vector<unfold_hit> & hits, llama_pos q_pos);
 
     std::map<int32_t, llama_fold_layer_state> fold_layers;
 

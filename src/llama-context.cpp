@@ -12,7 +12,9 @@
 #include "llama-ext.h"
 
 #include <cinttypes>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -1725,6 +1727,15 @@ int llama_context::decode(const llama_batch & batch_inp) {
         kv_fold = kv_iswa ? dynamic_cast<llama_kv_cache_fold *>(kv_iswa->get_base()) : nullptr;
     }
 
+    // CLR fold-KV prompt-side trigger (C4 fix, 2026-07-18): tail-position
+    // query hits collected during THIS call's prefill ubatch(es), fired only
+    // AFTER the ubatch loop (and any fold_compact() below) -- see the note
+    // at the fire site for why firing must be deferred rather than done
+    // inline during a stock-mode prefill ubatch.
+    std::vector<std::pair<llama_pos, std::map<int32_t, std::vector<float>>>> fold_prompt_tail;
+    uint32_t fold_prompt_n_head_q     = 0;
+    uint32_t fold_n_tok_done_this_call = 0;
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -1826,8 +1837,22 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 // (one-step-delayed trigger — queries persist across the answer
                 // tokens; ttl=32 keeps a fired span alive). Still inside the
                 // sched-synchronized region (THE sync rule) — safe to write
-                // cache rows. Skipped in prefill-harvest (multi-token) ubatches.
-                if (kv_fold->unfold_enabled() && !res->t_fold_q.empty() && ubatch.n_tokens == 1) {
+                // cache rows.
+                //
+                // C4 prompt-side trigger (2026-07-18): a multi-token
+                // (prefill) ubatch also captures a per-position query for
+                // every fold layer (gemma4-iswa.cpp does not gate the
+                // capture on n_tokens). Reuse it: this closes the decode-side
+                // trigger's structural gap where the fired span only becomes
+                // visible for the NEXT step's graph, so the first 1-2
+                // generated tokens right after a question never benefit
+                // (mechanism #2, docs/FOLD_MULTINEEDLE_FIX_2026-07-18.md) —
+                // by firing on the question's OWN prefill queries here, the
+                // match lands before generation's first decode() call even
+                // starts. Bounded to the LAST FOLD_UNFOLD_PROMPT_TAIL
+                // positions of THIS call (the question typically ends the
+                // prompt) to bound the added O(tail) scoring cost.
+                if (kv_fold->unfold_enabled() && !res->t_fold_q.empty()) {
                     std::map<int32_t, std::vector<float>> q_map;
                     uint32_t n_head_q = 0;
                     for (const auto & cap : res->t_fold_q) {
@@ -1839,10 +1864,50 @@ int llama_context::decode(const llama_batch & batch_inp) {
                         ggml_backend_tensor_get(cap.q, buf.data(), 0, ggml_nbytes(cap.q));
                         GGML_UNUSED(d_q);
                     }
-                    kv_fold->fold_unfold_step(q_map, n_head_q, ubatch.pos[0]);
+
+                    if (ubatch.n_tokens == 1) {
+                        kv_fold->fold_unfold_step(q_map, n_head_q, ubatch.pos[0]);
+                    } else {
+                        // NOTE: the actual fire is DEFERRED to just after
+                        // fold_compact() below, not done here. A stock-mode
+                        // prefill ubatch (n_tokens_all > fold_exact_window)
+                        // places THIS ubatch's own tokens in the transient
+                        // cell region [W .. W+BINS_MAX+CAP) — the SAME cell
+                        // range the unfold slots occupy — until fold_compact()
+                        // runs at the very end of this decode() call. Firing
+                        // (writing unfold-slot cells) here would race/collide
+                        // with that in-flight placement. Buffering the
+                        // per-position queries now and replaying them once
+                        // the cache is back in its stable ring+bins+unfold
+                        // layout is equivalent (fold_unfold_step's own
+                        // top-K/TTL logic is a pure function of q_pos and
+                        // the retained store, both already fixed by the time
+                        // this ubatch's graph ran) and avoids the collision.
+                        static const bool disabled = std::getenv("LLAMA_FOLD_UNFOLD_NO_PROMPTSIDE") != nullptr;
+                        if (!disabled) {
+                            const uint32_t tail_n     = llama_kv_cache_fold::FOLD_UNFOLD_PROMPT_TAIL;
+                            const uint32_t tail_start = n_tokens_all > tail_n ? n_tokens_all - tail_n : 0;
+                            fold_prompt_n_head_q = n_head_q;
+                            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                                const uint32_t idx_in_call = fold_n_tok_done_this_call + i;
+                                if (idx_in_call < tail_start) {
+                                    continue;
+                                }
+                                std::map<int32_t, std::vector<float>> q1;
+                                for (const auto & [il, buf] : q_map) {
+                                    const size_t stride = buf.size() / ubatch.n_tokens;
+                                    auto & dst = q1[il];
+                                    dst.assign(buf.begin() + (size_t) i * stride, buf.begin() + (size_t) (i + 1) * stride);
+                                }
+                                fold_prompt_tail.emplace_back(ubatch.pos[i], std::move(q1));
+                            }
+                        }
+                    }
                 }
             }
         }
+
+        fold_n_tok_done_this_call += ubatch.n_tokens;
 
         // plot the computation graph in dot format (for debugging purposes)
         //if (n_past%100 == 0) {
@@ -1955,6 +2020,41 @@ int llama_context::decode(const llama_batch & batch_inp) {
     if (kv_fold && kv_fold->fold_needs_compact()) {
         ggml_backend_sched_synchronize(sched.get());
         kv_fold->fold_compact();
+    }
+
+    // CLR fold-KV prompt-side trigger (C4 fix, 2026-07-18): replay the
+    // buffered tail-position query hits collected during this call's prefill
+    // ubatch(es), now that the cache is back in its stable ring+bins+unfold
+    // cell layout (any stock-mode transient placement this call used is gone
+    // after fold_compact() above). No additional ggml_backend_sched_synchronize
+    // is needed here: the last sync (either inside the ubatch loop above, or
+    // the one immediately above this block if compaction ran) still holds —
+    // no new graph has been queued since, and fold_unfold_step only performs
+    // host-side + tensor_set cache-row writes (THE sync rule is about not
+    // reading/writing cache rows while a graph may be in flight, not about
+    // re-syncing before every host-side write). This runs before this
+    // decode() call returns, i.e. strictly before generation's first token —
+    // the whole point of firing on the prompt's own queries instead of
+    // waiting for the one-step-delayed decode-side trigger.
+    if (kv_fold && !fold_prompt_tail.empty()) {
+        static const bool dbg_timing = std::getenv("LLAMA_FOLD_UNFOLD_TIMING") != nullptr;
+        const auto t_prompt0 = dbg_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+        // ONE global top-K search/fire over the whole tail (not one fold_unfold_step
+        // call per position) -- see fold_unfold_prompt_tail's header comment: firing
+        // each tail position's own independent top-K let up to tail_size*TOPK
+        // distinct spans compete for the FOLD_UNFOLD_CAP slots, saturating it with
+        // unrelated churn before generation even started (measured: the exact
+        // Ahab@16384_k3 instance stayed wrong end-to-end despite the correct span
+        // being *matched* repeatedly, because it kept getting partially evicted by
+        // competing matches from other tail positions).
+        kv_fold->fold_unfold_prompt_tail(fold_prompt_tail, fold_prompt_n_head_q);
+
+        if (dbg_timing) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prompt0).count();
+            LLAMA_LOG_INFO("fold-kv: PROMPT-SIDE trigger: %zu tail position(s) scored in %.2f ms (%.3f ms/position)\n",
+                    fold_prompt_tail.size(), ms, ms / (double) fold_prompt_tail.size());
+        }
     }
 
     // set to total number of outputs in the batch, for use in llama_get_logits_ith

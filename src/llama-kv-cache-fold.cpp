@@ -1037,10 +1037,9 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
     // index again excluding already-claimed spans) and fire all of them.
     const auto t_score0 = t_sync1;
     std::vector<unfold_hit> hits;
-    std::vector<int32_t>    hit_il;
     std::vector<double>     excl_pos;
     for (uint32_t rank = 0; rank < FOLD_UNFOLD_TOPK; ++rank) {
-        unfold_hit best; int32_t best_il = -1;
+        unfold_hit best;
         for (const auto & [il, q] : q_roped) {
             if (unfold_idx.find(il) == unfold_idx.end() || q.empty()) {
                 continue;
@@ -1048,18 +1047,15 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
             unfold_hit h = unfold_index_top1(il, q.data(), n_head, excl_pos);
             if (h.score > best.score) {
                 best = h;
-                best_il = il;
             }
         }
-        if (best_il < 0 || best.score <= fold_unfold_tau || best.row < 0) {
+        if (best.il < 0 || best.score <= fold_unfold_tau || best.row < 0) {
             break;
         }
         hits.push_back(best);
-        hit_il.push_back(best_il);
         excl_pos.push_back(best.pos);
     }
-    unfold_hit best     = hits.empty() ? unfold_hit{} : hits[0];
-    int32_t    best_il  = hits.empty() ? -1 : hit_il[0];
+    const unfold_hit best = hits.empty() ? unfold_hit{} : hits[0];
     if (dbg_timing) {
         const auto now = std::chrono::steady_clock::now();
         unfold_sync_ms_total  += std::chrono::duration<double, std::milli>(t_sync1 - t_step0).count();
@@ -1095,31 +1091,108 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
         }
     }
 
-    static const bool dbg = std::getenv("LLAMA_FOLD_DEBUG") != nullptr;
     static const bool dbg_score = std::getenv("LLAMA_FOLD_UNFOLD_SCORES") != nullptr;
-    if (dbg_score && best_il >= 0) {
+    if (dbg_score && best.il >= 0) {
         LLAMA_LOG_INFO("fold-kv: unfold score @ q_pos %d: best %.4f (layer %d, row %lld pos %.0f), %zu/%u hits\n",
-                (int) q_pos, (double) best.score, best_il, (long long) best.row, best.pos,
+                (int) q_pos, (double) best.score, best.il, (long long) best.row, best.pos,
                 hits.size(), FOLD_UNFOLD_TOPK);
     }
 
     // 2) LRU refold: slots not re-matched for > ttl steps
-    const llama_pos ttl = 32;
-    {
-        std::vector<size_t> stale;
-        for (size_t si = 0; si < unfold_slots.size(); ++si) {
-            if (unfold_slots[si].ret_row >= 0 && q_pos - unfold_slots[si].last_used > ttl) {
-                stale.push_back(si);
-            }
-        }
-        unfold_refold_slots(stale);
-    }
+    unfold_ttl_refold(q_pos);
 
     if (hits.empty()) {
         return; // no fire this step
     }
 
-    // 3) FIRE: unfold every hit's matched row +/- span, broadcast to all fold
+    // 3) FIRE (shared with fold_unfold_prompt_tail)
+    unfold_fire_hits(hits, q_pos);
+}
+
+void llama_kv_cache_fold::unfold_ttl_refold(llama_pos q_pos) {
+    const llama_pos ttl = 32;
+    std::vector<size_t> stale;
+    for (size_t si = 0; si < unfold_slots.size(); ++si) {
+        if (unfold_slots[si].ret_row >= 0 && q_pos - unfold_slots[si].last_used > ttl) {
+            stale.push_back(si);
+        }
+    }
+    unfold_refold_slots(stale);
+}
+
+void llama_kv_cache_fold::fold_unfold_prompt_tail(
+        const std::vector<std::pair<llama_pos, std::map<int32_t, std::vector<float>>>> & tail,
+        uint32_t n_head) {
+    if (!fold_unfold || fold_layers.empty() || tail.empty()) {
+        return;
+    }
+
+    unfold_index_sync();
+
+    // Single global top-K search over ALL (tail position, fold layer) pairs
+    // -- NOT a per-position top-K (see the header comment for why: firing
+    // each of the tail positions' own top-K independently would let up to
+    // tail.size() * FOLD_UNFOLD_TOPK distinct spans compete for
+    // FOLD_UNFOLD_CAP slots, which measured out as destructive churn: the
+    // very fix attempt this replaced tail-scored 32 positions independently
+    // and left the CAP permanently saturated with ~15-20 unrelated spans by
+    // the time generation started, evicting parts of the correct span before
+    // the model could read a stable, fully-populated version of it).
+    std::vector<unfold_hit> hits;
+    std::vector<double>     excl_pos;
+    for (uint32_t rank = 0; rank < FOLD_UNFOLD_TOPK; ++rank) {
+        unfold_hit best;
+        for (const auto & [qpos, q_roped] : tail) {
+            GGML_UNUSED(qpos);
+            for (const auto & [il, q] : q_roped) {
+                if (unfold_idx.find(il) == unfold_idx.end() || q.empty()) {
+                    continue;
+                }
+                unfold_hit h = unfold_index_top1(il, q.data(), n_head, excl_pos);
+                if (h.score > best.score) {
+                    best = h;
+                }
+            }
+        }
+        if (best.il < 0 || best.score <= fold_unfold_tau || best.row < 0) {
+            break;
+        }
+        hits.push_back(best);
+        excl_pos.push_back(best.pos);
+    }
+
+    static const bool dbg_score = std::getenv("LLAMA_FOLD_UNFOLD_SCORES") != nullptr;
+    if (dbg_score && !hits.empty()) {
+        LLAMA_LOG_INFO("fold-kv: PROMPT-TAIL score: best %.4f (layer %d, row %lld pos %.0f), %zu/%u hits over %zu tail positions\n",
+                (double) hits[0].score, hits[0].il, (long long) hits[0].row, hits[0].pos,
+                hits.size(), FOLD_UNFOLD_TOPK, tail.size());
+    }
+
+    // "now" for TTL/last_used bookkeeping: the LAST (most recent) tail
+    // position -- all tail positions are effectively simultaneous from the
+    // read side (generation has not started yet), so the position closest
+    // to where generation will resume is the right stamp: it keeps these
+    // slots from looking stale relative to the immediately-following decode
+    // steps' own q_pos values.
+    const llama_pos now_qpos = tail.back().first;
+
+    unfold_ttl_refold(now_qpos);
+
+    if (hits.empty()) {
+        return; // no fire
+    }
+
+    unfold_fire_hits(hits, now_qpos);
+}
+
+void llama_kv_cache_fold::unfold_fire_hits(const std::vector<unfold_hit> & hits, llama_pos q_pos) {
+    if (hits.empty()) {
+        return;
+    }
+    static const bool dbg_timing = std::getenv("LLAMA_FOLD_UNFOLD_TIMING") != nullptr;
+    static const bool dbg        = std::getenv("LLAMA_FOLD_DEBUG") != nullptr;
+
+    // FIRE: unfold every hit's matched row +/- span, broadcast to all fold
     // layers. All K hits are batched into ONE new_rows collection / ONE
     // eviction pass (same batching rationale as before, now over multiple
     // spans instead of one) so K simultaneous needles' spans are admitted
@@ -1268,8 +1341,9 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
     if (dbg) {
         size_t active = 0;
         for (const auto & s : unfold_slots) active += (s.ret_row >= 0);
+        const unfold_hit & best = hits[0]; // rank 0 is always the global best (see the search loops)
         LLAMA_LOG_INFO("fold-kv: UNFOLD fire @ q_pos %d: %zu hits (best layer %d, score %.4f, row %lld pos %.0f), span_w=%d, new = %d, active = %zu\n",
-                (int) q_pos, hits.size(), best_il, (double) best.score, (long long) best.row, best.pos,
+                (int) q_pos, hits.size(), best.il, (double) best.score, (long long) best.row, best.pos,
                 2 * fold_unfold_span + 1, n_new, active);
     }
 }
@@ -1413,6 +1487,10 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
         int32_t il, const float * q_roped, uint32_t n_head,
         const std::vector<double> & excl_pos) const {
     unfold_hit hit;
+    hit.il = il; // caller already knows which layer it asked to score; carry
+                 // it through so a caller aggregating hits across many
+                 // (position, layer) pairs (fold_unfold_prompt_tail) can still
+                 // report which layer won, without a parallel array.
 
     auto its = fold_layers.find(il);
     auto iti = unfold_idx.find(il);
