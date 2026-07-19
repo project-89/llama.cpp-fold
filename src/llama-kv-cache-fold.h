@@ -64,6 +64,16 @@ public:
     static constexpr uint32_t FOLD_UNFOLD_CAP  = 192; // max exact rows re-uploaded by the unfold controller
     static constexpr uint32_t FOLD_UNFOLD_TOPK = 3;   // concurrent distinct-span triggers per decode step (was top-1)
     static constexpr uint32_t FOLD_UNFOLD_SINK_GUARD = 4; // exclude these first (attention-sink) positions from the index
+    // C4 prompt-side-trigger fix (2026-07-18): during prefill, score the last
+    // this-many positions of the CURRENT llama_decode() call's prompt (the
+    // question typically ends it) against the retained-key index and fire
+    // matched spans BEFORE generation starts -- closes the one-step-delayed
+    // decode-side trigger's structural gap (mechanism #2, see
+    // coherence-lattice-compression/docs/FOLD_MULTINEEDLE_FIX_2026-07-18.md
+    // and FOLD_PROMPTSIDE_TRIGGER_2026-07-18.md) for the first answer
+    // token(s). Bounds the O(tail * TOPK * n_fold_layers) prefill scoring
+    // cost this adds. LLAMA_FOLD_UNFOLD_NO_PROMPTSIDE=1 disables (A/B).
+    static constexpr uint32_t FOLD_UNFOLD_PROMPT_TAIL = 32;
 
     // ring slot policy: token at pos p goes to cell (p mod W)
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const override;
