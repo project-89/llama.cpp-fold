@@ -1665,8 +1665,13 @@ static void unfold_rowdump(int32_t il, const std::vector<float> & rowbest,
     if (rd == nullptr) {
         return;
     }
-    static const int want = std::atoi(rd);
-    if (il != want) {
+    // V12 LAYER-SIGNAL (2026-07-20): "all" (or a negative layer) dumps EVERY
+    // fold layer in one pass, so a per-layer signal study needs one prefill
+    // instead of one per layer. The layer id is already printed on the line.
+    // Still pure instrumentation, still default off.
+    static const bool all  = (rd[0] == 'a' || rd[0] == 'A' || rd[0] == '-');
+    static const int  want = std::atoi(rd);
+    if (!all && il != want) {
         return;
     }
     std::string line;

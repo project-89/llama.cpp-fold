@@ -349,11 +349,18 @@ int main(int raw_argc, char ** raw_argv) {
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
-    llama_context_params ctx_params = llama_context_default_params();
-    llama_context * ctx = llama_init_from_model(model, ctx_params);
-    if (!ctx) {
-        fprintf(stderr, "Error: could not create context.\n");
-        return 1;
+    // V12 LAYER-SIGNAL (2026-07-20): tokenization needs only the vocab. Some
+    // GGUFs in this tree carry n_ctx_train = 0 / freq_base = 0 metadata, which
+    // made this (otherwise unused) context creation segfault. Create it lazily,
+    // only for the piece-printing path.
+    llama_context * ctx = nullptr;
+    if (!printing_ids) {
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx = llama_init_from_model(model, ctx_params);
+        if (!ctx) {
+            fprintf(stderr, "Error: could not create context.\n");
+            return 1;
+        }
     }
 
     // read entire prompt from stdin?
@@ -412,7 +419,7 @@ int main(int raw_argc, char ** raw_argv) {
         printf("Total number of tokens: %zu\n", tokens.size());
     }
     // silence valgrind
-    llama_free(ctx);
+    if (ctx) { llama_free(ctx); }
     llama_model_free(model);
 
     return 0;
