@@ -1053,7 +1053,7 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
         if (rank == 0) {
             best_raw = best;
         }
-        if (best.il < 0 || best.score <= fold_unfold_tau || best.row < 0) {
+        if (!unfold_gate_pass(best)) {
             break;
         }
         hits.push_back(best);
@@ -1097,17 +1097,23 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
 
     static const bool dbg_score = std::getenv("LLAMA_FOLD_UNFOLD_SCORES") != nullptr;
     if (dbg_score && best.il >= 0) {
-        LLAMA_LOG_INFO("fold-kv: unfold score @ q_pos %d: best %.4f (layer %d, row %lld pos %.0f), %zu/%u hits\n",
+        LLAMA_LOG_INFO("fold-kv: unfold score @ q_pos %d: best %.4f (layer %d, row %lld pos %.0f), %zu/%u hits | dist mean %.4f sd %.4f second %.4f n %lld z %.3f margin %.4f ratio %.3f\n",
                 (int) q_pos, (double) best.score, best.il, (long long) best.row, best.pos,
-                hits.size(), FOLD_UNFOLD_TOPK);
+                hits.size(), FOLD_UNFOLD_TOPK,
+                (double) best.mean, (double) best.sd, (double) best.second,
+                (long long) best.n_rows, (double) best.z(), (double) best.margin(),
+                (double) best.ratio());
     }
     // sub-tau instrument: report the argmax even when NOTHING clears tau, so a
     // no-fire run is still measurable (which row would have won, and how close
     // its cosine got). Addressing-frame experiments need this.
     if (dbg_score && best.il < 0 && best_raw.il >= 0) {
-        LLAMA_LOG_INFO("fold-kv: unfold subtau @ q_pos %d: best %.4f (layer %d, row %lld pos %.0f), tau %.4f\n",
+        LLAMA_LOG_INFO("fold-kv: unfold subtau @ q_pos %d: best %.4f (layer %d, row %lld pos %.0f), tau %.4f | dist mean %.4f sd %.4f second %.4f n %lld z %.3f margin %.4f ratio %.3f\n",
                 (int) q_pos, (double) best_raw.score, best_raw.il,
-                (long long) best_raw.row, best_raw.pos, (double) fold_unfold_tau);
+                (long long) best_raw.row, best_raw.pos, (double) fold_unfold_tau,
+                (double) best_raw.mean, (double) best_raw.sd, (double) best_raw.second,
+                (long long) best_raw.n_rows, (double) best_raw.z(), (double) best_raw.margin(),
+                (double) best_raw.ratio());
     }
 
     // 2) LRU refold: slots not re-matched for > ttl steps
@@ -1170,7 +1176,7 @@ void llama_kv_cache_fold::fold_unfold_prompt_tail(
         if (rank == 0) {
             best_raw = best;
         }
-        if (best.il < 0 || best.score <= fold_unfold_tau || best.row < 0) {
+        if (!unfold_gate_pass(best)) {
             break;
         }
         hits.push_back(best);
@@ -1179,16 +1185,22 @@ void llama_kv_cache_fold::fold_unfold_prompt_tail(
 
     static const bool dbg_score = std::getenv("LLAMA_FOLD_UNFOLD_SCORES") != nullptr;
     if (dbg_score && !hits.empty()) {
-        LLAMA_LOG_INFO("fold-kv: PROMPT-TAIL score: best %.4f (layer %d, row %lld pos %.0f), %zu/%u hits over %zu tail positions\n",
+        LLAMA_LOG_INFO("fold-kv: PROMPT-TAIL score: best %.4f (layer %d, row %lld pos %.0f), %zu/%u hits over %zu tail positions | dist mean %.4f sd %.4f second %.4f n %lld z %.3f margin %.4f ratio %.3f\n",
                 (double) hits[0].score, hits[0].il, (long long) hits[0].row, hits[0].pos,
-                hits.size(), FOLD_UNFOLD_TOPK, tail.size());
+                hits.size(), FOLD_UNFOLD_TOPK, tail.size(),
+                (double) hits[0].mean, (double) hits[0].sd, (double) hits[0].second,
+                (long long) hits[0].n_rows, (double) hits[0].z(), (double) hits[0].margin(),
+                (double) hits[0].ratio());
     }
     // sub-tau instrument (see fold_unfold_step): a prompt tail that clears
     // nothing still reports which retained row was closest and how close.
     if (dbg_score && hits.empty() && best_raw.il >= 0) {
-        LLAMA_LOG_INFO("fold-kv: PROMPT-TAIL subtau: best %.4f (layer %d, row %lld pos %.0f), tau %.4f, over %zu tail positions\n",
+        LLAMA_LOG_INFO("fold-kv: PROMPT-TAIL subtau: best %.4f (layer %d, row %lld pos %.0f), tau %.4f, over %zu tail positions | dist mean %.4f sd %.4f second %.4f n %lld z %.3f margin %.4f ratio %.3f\n",
                 (double) best_raw.score, best_raw.il, (long long) best_raw.row,
-                best_raw.pos, (double) fold_unfold_tau, tail.size());
+                best_raw.pos, (double) fold_unfold_tau, tail.size(),
+                (double) best_raw.mean, (double) best_raw.sd, (double) best_raw.second,
+                (long long) best_raw.n_rows, (double) best_raw.z(), (double) best_raw.margin(),
+                (double) best_raw.ratio());
     }
 
     // "now" for TTL/last_used bookkeeping: the LAST (most recent) tail
@@ -1518,6 +1530,66 @@ double llama_kv_cache_fold::unfold_index_selftest(int32_t il) const {
     return frac;
 }
 
+// REGIME-AWARE-TAU (2026-07-20): summarise this step's score distribution over
+// the eligible retained rows. `second` deliberately excludes rows inside the
+// winner's own span (+/-span): neighbouring rows of the SAME fact are not
+// competitors, and counting them would make every margin ~0.
+static void unfold_fill_dist(llama_kv_cache_fold::unfold_hit & hit,
+                             const std::vector<float> & rowbest,
+                             const std::vector<float> & ret_pos,
+                             double span_radius) {
+    double sum = 0.0, sum2 = 0.0;
+    int64_t n = 0;
+    float second = -1.0f;
+    for (size_t i = 0; i < rowbest.size(); ++i) {
+        if (rowbest[i] < -1.5f) {
+            continue; // row was excluded (sink guard / already-claimed span)
+        }
+        sum  += rowbest[i];
+        sum2 += (double) rowbest[i]*rowbest[i];
+        n++;
+        if (hit.row >= 0 && i < ret_pos.size() &&
+            std::abs((double) ret_pos[i] - hit.pos) <= span_radius) {
+            continue; // inside the winner's own span
+        }
+        if (rowbest[i] > second) {
+            second = rowbest[i];
+        }
+    }
+    if (n > 0) {
+        const double m = sum / (double) n;
+        hit.mean = (float) m;
+        hit.sd   = (float) std::sqrt(std::max(0.0, sum2/(double) n - m*m));
+    }
+    hit.second = second;
+    hit.n_rows = n;
+}
+
+// Default (no env set) is EXACTLY the shipped rule: score > tau. Every
+// regime-aware rule is opt-in via LLAMA_FOLD_UNFOLD_REGIME.
+bool llama_kv_cache_fold::unfold_gate_pass(const unfold_hit & h) const {
+    if (h.il < 0 || h.row < 0) {
+        return false;
+    }
+    static const char * regime = std::getenv("LLAMA_FOLD_UNFOLD_REGIME");
+    if (regime == nullptr) {
+        return h.score > fold_unfold_tau;
+    }
+    static const float zk     = std::getenv("LLAMA_FOLD_UNFOLD_ZK")     ? std::atof(std::getenv("LLAMA_FOLD_UNFOLD_ZK"))     : 3.0f;
+    static const float mrg    = std::getenv("LLAMA_FOLD_UNFOLD_MARGIN") ? std::atof(std::getenv("LLAMA_FOLD_UNFOLD_MARGIN")) : 0.05f;
+    static const float rat    = std::getenv("LLAMA_FOLD_UNFOLD_RATIO")  ? std::atof(std::getenv("LLAMA_FOLD_UNFOLD_RATIO"))  : 1.15f;
+    static const float floorv = std::getenv("LLAMA_FOLD_UNFOLD_FLOOR")  ? std::atof(std::getenv("LLAMA_FOLD_UNFOLD_FLOOR"))  : 0.25f;
+    static const std::string r(regime);
+    if (h.score <= floorv || h.n_rows < 2) {
+        return false;
+    }
+    if (r == "z")       return h.z() >= zk;
+    if (r == "margin")  return h.margin() >= mrg;
+    if (r == "ratio")   return h.ratio() >= rat;
+    if (r == "zmargin") return h.z() >= zk && h.margin() >= mrg;
+    return h.score > fold_unfold_tau; // unknown regime name -> shipped rule
+}
+
 llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
         int32_t il, const float * q_roped, uint32_t n_head,
         const std::vector<double> & excl_pos) const {
@@ -1577,6 +1649,11 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
     // content routing — exclude them as unfold candidates (documented
     // deviation; the E2B reference did not need this, the 26B does).
 
+    // REGIME-AWARE-TAU: per-row best cosine over heads, kept for every eligible
+    // row so the caller can gate on the row's position in THIS step's
+    // distribution (z / margin / ratio) rather than on an absolute constant.
+    std::vector<float> rowbest((size_t) M, -2.0f);
+
 #ifdef LLAMA_FOLD_ACCELERATE
     static const bool force_scalar = std::getenv("LLAMA_FOLD_UNFOLD_SCALAR") != nullptr;
     if (!force_scalar) {
@@ -1600,6 +1677,9 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
             }
             const float * srow = scores.data() + i*n_groups;
             for (uint32_t hh = 0; hh < n_groups; ++hh) {
+                if (srow[hh] > rowbest[i]) {
+                    rowbest[i] = srow[hh];
+                }
                 if (srow[hh] > hit.score) {
                     hit.score = srow[hh];
                     hit.row   = (int64_t) i;
@@ -1608,6 +1688,7 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
             }
         }
     }
+    unfold_fill_dist(hit, rowbest, st.ret_pos, (double) fold_unfold_span + 0.5);
     return hit;
     }
 #endif
@@ -1623,6 +1704,9 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
             const float * qq = qh.data() + (size_t) h*d;
             float s = 0.0f;
             for (uint32_t c = 0; c < d; ++c) s += qq[c]*kk[c];
+            if (s > rowbest[i]) {
+                rowbest[i] = s;
+            }
             if (s > hit.score) {
                 hit.score = s;
                 hit.row   = (int64_t) i;
@@ -1630,5 +1714,6 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
             }
         }
     }
+    unfold_fill_dist(hit, rowbest, st.ret_pos, (double) fold_unfold_span + 0.5);
     return hit;
 }

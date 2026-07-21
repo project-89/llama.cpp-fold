@@ -178,7 +178,27 @@ public:
         int64_t row   = -1;    // best retained-row index (eviction order)
         double  pos   = -1.0;  // its true position
         int32_t il    = -1;    // which fold layer produced this hit (diagnostic only)
+        // REGIME-AWARE-TAU (2026-07-20): the step's own score distribution over
+        // the scored retained rows (per-row max over heads), so a gate can ask
+        // "does this row STAND OUT here?" instead of "is this cosine large?".
+        // A fixed tau serves only one query regime (tau=0.52 was tuned on
+        // verbatim codewords, which reach ~0.6; a paraphrase tops out ~0.49).
+        float   mean   = 0.0f; // mean of per-row best cosines (eligible rows)
+        float   sd     = 0.0f; // population sd of the same
+        float   second = -1.0f;// best per-row cosine OUTSIDE +/-span of `row`
+        int64_t n_rows = 0;    // eligible rows scored
+        float   z() const { return sd > 1e-6f ? (score - mean) / sd : 0.0f; }
+        float   margin() const { return second >= 0.0f ? score - second : score; }
+        float   ratio()  const { return second > 1e-6f ? score / second : 99.0f; }
     };
+
+    // regime-aware fire gate. Default (no env) == shipped behaviour: score > tau.
+    //   LLAMA_FOLD_UNFOLD_REGIME = z | margin | ratio | zmargin
+    //   LLAMA_FOLD_UNFOLD_ZK / _MARGIN / _RATIO  — the rule's bound
+    //   LLAMA_FOLD_UNFOLD_FLOOR — absolute cosine floor ANDed with the rule
+    //                             (suppresses pure-noise firing when nothing
+    //                              in the store is relevant at all)
+    bool unfold_gate_pass(const unfold_hit & h) const;
 
     // refresh the per-layer roped+normalized retained-key matrices from the
     // fold state (incremental; ropes only newly-retained rows). Call under the
