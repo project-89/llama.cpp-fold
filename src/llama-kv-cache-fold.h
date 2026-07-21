@@ -274,6 +274,14 @@ private:
     struct unfold_index_t {
         std::vector<float> kr; // [n * n_kv * d] roped, per-kv-head L2-normalized
         size_t n = 0;          // rows already roped into kr
+        // HEAD-BIAS FIX (2026-07-20, LLAMA_FOLD_UNFOLD_CENTER): mean-centred
+        // copy of kr. The retained rows share a large query-independent common
+        // key direction; an uncentred cosine ranks rows mostly by their
+        // projection onto that direction, which is a positional, not semantic,
+        // quantity. kc = normalize(kr_i - mean_j kr_j), recomputed whenever n
+        // grows. Empty unless the env flag is set.
+        std::vector<float> kc;
+        size_t nc = 0;         // rows valid in kc
     };
     std::map<int32_t, unfold_index_t> unfold_idx;
 

@@ -1423,6 +1423,20 @@ size_t llama_kv_cache_fold::unfold_retained_bytes() const {
     return b;
 }
 
+// HEAD-BIAS FIX (2026-07-20): the compile-time FOLD_UNFOLD_SINK_GUARD = 4 was
+// set one row too low for this artifact. Position 4 -- the FIRST row the guard
+// admits -- carries a query-generic key direction that wins the max-over-heads
+// cosine in ~40% of scored steps regardless of what was asked (see
+// docs/analysis/FOLD_HEAD_BIAS_2026-07-20.md). Make the guard tunable so the
+// sink can actually be excluded. Default is the shipped constant: unchanged.
+static uint32_t unfold_sink_guard() {
+    static const uint32_t g =
+        std::getenv("LLAMA_FOLD_UNFOLD_SINK_GUARD")
+            ? (uint32_t) std::atoi(std::getenv("LLAMA_FOLD_UNFOLD_SINK_GUARD"))
+            : llama_kv_cache_fold::FOLD_UNFOLD_SINK_GUARD;
+    return g;
+}
+
 void llama_kv_cache_fold::unfold_index_sync() {
     if (!fold_unfold) {
         return;
@@ -1472,6 +1486,57 @@ void llama_kv_cache_fold::unfold_index_sync() {
             }
         }
         idx.n = M;
+    }
+
+    // HEAD-BIAS FIX (2026-07-20): opt-in mean-centred index. See unfold_index_t.
+    static const bool center = std::getenv("LLAMA_FOLD_UNFOLD_CENTER") != nullptr;
+    if (center) {
+        for (auto & [il, st] : fold_layers) {
+            if (!st.retain) {
+                continue;
+            }
+            auto & idx = unfold_idx[il];
+            const size_t M   = idx.n;
+            const size_t row = (size_t) st.n_kv * st.d;
+            if (M == 0 || idx.nc == M) {
+                continue;
+            }
+            static bool once3 = false;
+            if (!once3) { once3 = true; LLAMA_LOG_INFO("fold-kv: MEAN-CENTRED unfold index ACTIVE\n"); }
+            // mean over the SCORED rows only (rows the sink guard excludes are
+            // never candidates and must not drag the mean).
+            std::vector<double> mu(row, 0.0);
+            size_t nmu = 0;
+            for (size_t i = 0; i < M; ++i) {
+                if (st.ret_pos[i] < (float) unfold_sink_guard()) {
+                    continue;
+                }
+                const float * s = idx.kr.data() + i*row;
+                for (size_t j = 0; j < row; ++j) mu[j] += (double) s[j];
+                nmu++;
+            }
+            if (nmu == 0) {
+                continue;
+            }
+            for (size_t j = 0; j < row; ++j) mu[j] /= (double) nmu;
+            idx.kc.resize(M * row);
+            for (size_t i = 0; i < M; ++i) {
+                const float * s = idx.kr.data() + i*row;
+                float * o = idx.kc.data() + i*row;
+                for (uint32_t h = 0; h < st.n_kv; ++h) {
+                    double nrm = 0.0;
+                    for (uint32_t c = 0; c < st.d; ++c) {
+                        const size_t j = (size_t) h*st.d + c;
+                        const double v = (double) s[j] - mu[j];
+                        o[j] = (float) v;
+                        nrm += v*v;
+                    }
+                    const float inv = nrm > 0.0 ? (float) (1.0/std::sqrt(nrm)) : 0.0f;
+                    for (uint32_t c = 0; c < st.d; ++c) o[(size_t) h*st.d + c] *= inv;
+                }
+            }
+            idx.nc = M;
+        }
     }
 }
 
@@ -1590,6 +1655,33 @@ bool llama_kv_cache_fold::unfold_gate_pass(const unfold_hit & h) const {
     return h.score > fold_unfold_tau; // unknown regime name -> shipped rule
 }
 
+// HEAD-BIAS DIAGNOSTIC (2026-07-20, LLAMA_FOLD_UNFOLD_ROWDUMP=<layer>): dump
+// the per-row best cosine against true position for one layer, so the slot
+// profile of the SCORES (not just of the fires) can be measured directly.
+// Pure instrumentation: no effect on scoring or gating.
+static void unfold_rowdump(int32_t il, const std::vector<float> & rowbest,
+                           const std::vector<float> & ret_pos) {
+    static const char * rd = std::getenv("LLAMA_FOLD_UNFOLD_ROWDUMP");
+    if (rd == nullptr) {
+        return;
+    }
+    static const int want = std::atoi(rd);
+    if (il != want) {
+        return;
+    }
+    std::string line;
+    char buf[64];
+    for (size_t i = 0; i < rowbest.size(); ++i) {
+        if (rowbest[i] < -1.5f) {
+            continue;
+        }
+        snprintf(buf, sizeof(buf), "%.0f:%.4f ", i < ret_pos.size() ? (double) ret_pos[i] : -1.0,
+                 (double) rowbest[i]);
+        line += buf;
+    }
+    LLAMA_LOG_INFO("fold-kv: unfold rowdump L%d %s\n", il, line.c_str());
+}
+
 llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
         int32_t il, const float * q_roped, uint32_t n_head,
         const std::vector<double> & excl_pos) const {
@@ -1654,6 +1746,9 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
     // distribution (z / margin / ratio) rather than on an absolute constant.
     std::vector<float> rowbest((size_t) M, -2.0f);
 
+    // HEAD-BIAS FIX: score against the mean-centred index when it is built.
+    const float * KMAT = (idx.nc >= M && !idx.kc.empty()) ? idx.kc.data() : idx.kr.data();
+
 #ifdef LLAMA_FOLD_ACCELERATE
     static const bool force_scalar = std::getenv("LLAMA_FOLD_UNFOLD_SCALAR") != nullptr;
     if (!force_scalar) {
@@ -1665,14 +1760,14 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
     // the global argmax over (g, i, local head) is the top-1.
     std::vector<float> scores((size_t) M * n_groups);
     for (uint32_t g = 0; g < st.n_kv; ++g) {
-        const float * A = idx.kr.data() + (size_t) g*d;          // M x d,        lda = row
+        const float * A = KMAT + (size_t) g*d;                   // M x d,        lda = row
         const float * B = qh.data() + (size_t) g*n_groups*d;     // n_groups x d, ldb = d
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
                     (int) M, (int) n_groups, (int) d,
                     1.0f, A, (int) row, B, (int) d,
                     0.0f, scores.data(), (int) n_groups);
         for (size_t i = 0; i < M; ++i) {
-            if (st.ret_pos[i] < (float) FOLD_UNFOLD_SINK_GUARD || is_excluded(st.ret_pos[i])) {
+            if (st.ret_pos[i] < (float) unfold_sink_guard() || is_excluded(st.ret_pos[i])) {
                 continue;
             }
             const float * srow = scores.data() + i*n_groups;
@@ -1688,16 +1783,17 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
             }
         }
     }
+    unfold_rowdump(il, rowbest, st.ret_pos);
     unfold_fill_dist(hit, rowbest, st.ret_pos, (double) fold_unfold_span + 0.5);
     return hit;
     }
 #endif
     // scalar fallback (non-Accelerate builds, or LLAMA_FOLD_UNFOLD_SCALAR=1)
     for (size_t i = 0; i < M; ++i) {
-        if (st.ret_pos[i] < (float) FOLD_UNFOLD_SINK_GUARD || is_excluded(st.ret_pos[i])) {
+        if (st.ret_pos[i] < (float) unfold_sink_guard() || is_excluded(st.ret_pos[i])) {
             continue;
         }
-        const float * krow = idx.kr.data() + i*row;
+        const float * krow = KMAT + i*row;
         for (uint32_t h = 0; h < n_head; ++h) {
             const uint32_t g = h / n_groups;
             const float * kk = krow + (size_t) g*d;
@@ -1714,6 +1810,7 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
             }
         }
     }
+    unfold_rowdump(il, rowbest, st.ret_pos);
     unfold_fill_dist(hit, rowbest, st.ret_pos, (double) fold_unfold_span + 0.5);
     return hit;
 }
