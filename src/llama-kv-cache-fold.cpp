@@ -1038,6 +1038,7 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
     const auto t_score0 = t_sync1;
     std::vector<unfold_hit> hits;
     std::vector<double>     excl_pos;
+    unfold_hit              best_raw;   // rank-0 argmax REGARDLESS of tau (instrument)
     for (uint32_t rank = 0; rank < FOLD_UNFOLD_TOPK; ++rank) {
         unfold_hit best;
         for (const auto & [il, q] : q_roped) {
@@ -1048,6 +1049,9 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
             if (h.score > best.score) {
                 best = h;
             }
+        }
+        if (rank == 0) {
+            best_raw = best;
         }
         if (best.il < 0 || best.score <= fold_unfold_tau || best.row < 0) {
             break;
@@ -1097,6 +1101,14 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
                 (int) q_pos, (double) best.score, best.il, (long long) best.row, best.pos,
                 hits.size(), FOLD_UNFOLD_TOPK);
     }
+    // sub-tau instrument: report the argmax even when NOTHING clears tau, so a
+    // no-fire run is still measurable (which row would have won, and how close
+    // its cosine got). Addressing-frame experiments need this.
+    if (dbg_score && best.il < 0 && best_raw.il >= 0) {
+        LLAMA_LOG_INFO("fold-kv: unfold subtau @ q_pos %d: best %.4f (layer %d, row %lld pos %.0f), tau %.4f\n",
+                (int) q_pos, (double) best_raw.score, best_raw.il,
+                (long long) best_raw.row, best_raw.pos, (double) fold_unfold_tau);
+    }
 
     // 2) LRU refold: slots not re-matched for > ttl steps
     unfold_ttl_refold(q_pos);
@@ -1140,6 +1152,7 @@ void llama_kv_cache_fold::fold_unfold_prompt_tail(
     // the model could read a stable, fully-populated version of it).
     std::vector<unfold_hit> hits;
     std::vector<double>     excl_pos;
+    unfold_hit              best_raw;   // rank-0 argmax REGARDLESS of tau (instrument)
     for (uint32_t rank = 0; rank < FOLD_UNFOLD_TOPK; ++rank) {
         unfold_hit best;
         for (const auto & [qpos, q_roped] : tail) {
@@ -1154,6 +1167,9 @@ void llama_kv_cache_fold::fold_unfold_prompt_tail(
                 }
             }
         }
+        if (rank == 0) {
+            best_raw = best;
+        }
         if (best.il < 0 || best.score <= fold_unfold_tau || best.row < 0) {
             break;
         }
@@ -1166,6 +1182,13 @@ void llama_kv_cache_fold::fold_unfold_prompt_tail(
         LLAMA_LOG_INFO("fold-kv: PROMPT-TAIL score: best %.4f (layer %d, row %lld pos %.0f), %zu/%u hits over %zu tail positions\n",
                 (double) hits[0].score, hits[0].il, (long long) hits[0].row, hits[0].pos,
                 hits.size(), FOLD_UNFOLD_TOPK, tail.size());
+    }
+    // sub-tau instrument (see fold_unfold_step): a prompt tail that clears
+    // nothing still reports which retained row was closest and how close.
+    if (dbg_score && hits.empty() && best_raw.il >= 0) {
+        LLAMA_LOG_INFO("fold-kv: PROMPT-TAIL subtau: best %.4f (layer %d, row %lld pos %.0f), tau %.4f, over %zu tail positions\n",
+                (double) best_raw.score, best_raw.il, (long long) best_raw.row,
+                best_raw.pos, (double) fold_unfold_tau, tail.size());
     }
 
     // "now" for TTL/last_used bookkeeping: the LAST (most recent) tail
@@ -1411,8 +1434,20 @@ void llama_kv_cache_fold::unfold_index_sync() {
             for (size_t j = 0; j < row; ++j) {
                 kf[j] = llama_fold_f16_to_f32(src[j]);
             }
-            // rope at its true position (content frame -> rope frame, pre-RR)
+            // rope at its true position (content frame -> rope frame, pre-RR).
+            // CONTENT-FRAME addressing: under LLAMA_FOLD_UNFOLD_CONTENT_FRAME
+            // the index stays in the unroped content frame, matching the
+            // pre-rope query captured in gemma4-iswa.cpp. Removes the relative
+            // RoPE rotation between a late question and an early fact.
+            static const bool content_frame =
+                std::getenv("LLAMA_FOLD_UNFOLD_CONTENT_FRAME") != nullptr;
+            if (content_frame) {
+                static bool once2 = false;
+                if (!once2) { once2 = true; LLAMA_LOG_INFO("fold-kv: CONTENT-FRAME index ACTIVE (unroped retained keys)\n"); }
+                kr = kf;
+            } else {
             host_rope_row(il, kf.data(), kr.data(), (double) st.ret_pos[i]);
+            }
             // L2-normalize per kv head
             float * dst = idx.kr.data() + i*row;
             for (uint32_t h = 0; h < st.n_kv; ++h) {
