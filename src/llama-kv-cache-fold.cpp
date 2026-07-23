@@ -4,14 +4,23 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <set>
+#include <string>
 
 #ifdef LLAMA_FOLD_ACCELERATE
 #include <Accelerate/Accelerate.h>
 #endif
+
+// TRIGGER-FIX (2026-07-22): forward declarations for the three env-gated
+// unfold-trigger repairs (defined below near unfold_sink_guard). Needed because
+// the cross-layer argmax callers appear earlier in the file than the helpers.
+static bool  unfold_layer_allowed(int32_t il);
+static float unfold_contrast_key(const llama_kv_cache_fold::unfold_hit & h);
 
 llama_kv_cache_fold::llama_kv_cache_fold(
         const llama_model & model,
@@ -1045,8 +1054,15 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
             if (unfold_idx.find(il) == unfold_idx.end() || q.empty()) {
                 continue;
             }
+            if (!unfold_layer_allowed(il)) {   // TRIGGER-FIX (1): layer allow-list
+                continue;
+            }
             unfold_hit h = unfold_index_top1(il, q.data(), n_head, excl_pos);
-            if (h.score > best.score) {
+            // TRIGGER-FIX (2): cross-layer argmax on the contrast key (raw score
+            // when CONTRAST unset). The winning hit keeps its own raw score for
+            // the fire gate.
+            if (h.il >= 0 && h.row >= 0 &&
+                (best.il < 0 || unfold_contrast_key(h) > unfold_contrast_key(best))) {
                 best = h;
             }
         }
@@ -1167,8 +1183,13 @@ void llama_kv_cache_fold::fold_unfold_prompt_tail(
                 if (unfold_idx.find(il) == unfold_idx.end() || q.empty()) {
                     continue;
                 }
+                if (!unfold_layer_allowed(il)) {   // TRIGGER-FIX (1): layer allow-list
+                    continue;
+                }
                 unfold_hit h = unfold_index_top1(il, q.data(), n_head, excl_pos);
-                if (h.score > best.score) {
+                // TRIGGER-FIX (2): cross-layer argmax on the contrast key.
+                if (h.il >= 0 && h.row >= 0 &&
+                    (best.il < 0 || unfold_contrast_key(h) > unfold_contrast_key(best))) {
                     best = h;
                 }
             }
@@ -1435,6 +1456,151 @@ static uint32_t unfold_sink_guard() {
             ? (uint32_t) std::atoi(std::getenv("LLAMA_FOLD_UNFOLD_SINK_GUARD"))
             : llama_kv_cache_fold::FOLD_UNFOLD_SINK_GUARD;
     return g;
+}
+
+// TRIGGER-FIX (2026-07-22, TRIGGER_FIX_PREREG_2026-07-22.md): three env-gated,
+// independently-toggleable unfold-trigger repairs from V12_LAYER_SIGNAL §5. All
+// DEFAULT OFF -- with none of these env vars set, scoring/gating is byte-for-byte
+// the shipped behaviour.
+//
+// (1) LLAMA_FOLD_UNFOLD_LAYERS -- comma-separated fold-layer allow-list (e.g.
+//     "11,17,23,29" to drop the dead-but-loud layer 5). Unset = all layers.
+static bool unfold_layer_allowed(int32_t il) {
+    static const bool have = std::getenv("LLAMA_FOLD_UNFOLD_LAYERS") != nullptr;
+    if (!have) {
+        return true;
+    }
+    static const std::set<int32_t> allow = []() {
+        std::set<int32_t> s;
+        const char * e = std::getenv("LLAMA_FOLD_UNFOLD_LAYERS");
+        std::string cur;
+        for (const char * p = e; ; ++p) {
+            if (*p == ',' || *p == '\0') {
+                if (!cur.empty()) {
+                    s.insert(std::atoi(cur.c_str()));
+                }
+                cur.clear();
+                if (*p == '\0') {
+                    break;
+                }
+            } else if (!std::isspace((unsigned char) *p)) {
+                cur.push_back(*p);
+            }
+        }
+        return s;
+    }();
+    return allow.count(il) > 0;
+}
+
+// (2) LLAMA_FOLD_UNFOLD_CONTRAST -- per-layer contrast key used ONLY for the
+//     cross-layer argmax (not for the fire threshold, which stays on the raw
+//     score / regime rule). The raw per-layer cosine scale spans 0.19-0.40, so
+//     the global argmax is otherwise decided by per-layer scale, not content.
+//     Subtract each layer's own common mode (mean over retained rows), optionally
+//     divide by its sd. Unset = compare raw score (shipped).
+//       "mean" | "1"  ->  score - layer_mean
+//       "z"           ->  (score - layer_mean) / layer_sd
+enum unfold_contrast_mode { UC_OFF = 0, UC_MEAN, UC_Z };
+static unfold_contrast_mode unfold_contrast_mode_get() {
+    static const unfold_contrast_mode m = []() {
+        const char * e = std::getenv("LLAMA_FOLD_UNFOLD_CONTRAST");
+        if (e == nullptr) {
+            return UC_OFF;
+        }
+        if (e[0] == 'z' || e[0] == 'Z') {
+            return UC_Z;
+        }
+        return UC_MEAN;
+    }();
+    return m;
+}
+static float unfold_contrast_key(const llama_kv_cache_fold::unfold_hit & h) {
+    switch (unfold_contrast_mode_get()) {
+        case UC_Z:    return h.z();
+        case UC_MEAN: return h.score - h.mean;
+        default:      return h.score;
+    }
+}
+
+// (3) LLAMA_FOLD_UNFOLD_SPAN_MEAN -- window W. When W>1 the needle decision is
+//     the top box-mean window of W consecutive ELIGIBLE retained rows (stride
+//     W/2), and the hit's distribution (mean/sd/second) is recomputed over the
+//     WINDOW means so a z/margin gate operates on windows, not rows. Unset or
+//     <=1 = row argmax (shipped). Returns true if it replaced the hit.
+static int unfold_span_mean_w() {
+    static const int w = std::getenv("LLAMA_FOLD_UNFOLD_SPAN_MEAN")
+        ? std::atoi(std::getenv("LLAMA_FOLD_UNFOLD_SPAN_MEAN")) : 0;
+    return w;
+}
+static bool unfold_apply_span_mean(llama_kv_cache_fold::unfold_hit & hit,
+                                   const std::vector<float> & rowbest,
+                                   const std::vector<float> & ret_pos) {
+    const int W = unfold_span_mean_w();
+    if (W <= 1) {
+        return false;
+    }
+    const size_t M = rowbest.size();
+    // eligible rows in store order (== position order); sink/claimed rows are -2.
+    std::vector<size_t> elig;
+    elig.reserve(M);
+    for (size_t i = 0; i < M; ++i) {
+        if (rowbest[i] > -1.5f) {
+            elig.push_back(i);
+        }
+    }
+    if (elig.size() < (size_t) W) {
+        return false; // not enough eligible rows to aggregate; keep row argmax
+    }
+    const size_t stride = std::max<size_t>(1, (size_t) (W / 2));
+    std::vector<float>  wmean;
+    std::vector<size_t> wcenter;
+    for (size_t s = 0; s + (size_t) W <= elig.size(); s += stride) {
+        double sum = 0.0;
+        for (size_t k = 0; k < (size_t) W; ++k) {
+            sum += rowbest[elig[s + k]];
+        }
+        wmean.push_back((float) (sum / (double) W));
+        wcenter.push_back(elig[s + (size_t) (W / 2)]);
+    }
+    if (wmean.empty()) {
+        return false;
+    }
+    // top window
+    size_t best_w = 0;
+    for (size_t w = 1; w < wmean.size(); ++w) {
+        if (wmean[w] > wmean[best_w]) {
+            best_w = w;
+        }
+    }
+    const size_t center = wcenter[best_w];
+    // distribution over windows, excluding windows whose center is within W of
+    // the winner (same-fact neighbours) for `second`, matching the row-level
+    // fill_dist convention.
+    double sum = 0.0, sum2 = 0.0;
+    int64_t n = 0;
+    float second = -1.0f;
+    for (size_t w = 0; w < wmean.size(); ++w) {
+        sum  += wmean[w];
+        sum2 += (double) wmean[w] * wmean[w];
+        n++;
+        if (std::abs((double) ret_pos[wcenter[w]] - (double) ret_pos[center]) <= (double) W) {
+            continue;
+        }
+        if (wmean[w] > second) {
+            second = wmean[w];
+        }
+    }
+    hit.score  = wmean[best_w];
+    hit.row    = (int64_t) center;
+    hit.pos    = (double) ret_pos[center];
+    hit.second = second;
+    hit.n_rows = n;
+    if (n > 0) {
+        const double m = sum / (double) n;
+        hit.mean = (float) m;
+        hit.sd   = (float) std::sqrt(std::max(0.0, sum2 / (double) n - m * m));
+    }
+    return true;
 }
 
 void llama_kv_cache_fold::unfold_index_sync() {
@@ -1789,7 +1955,12 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
         }
     }
     unfold_rowdump(il, rowbest, st.ret_pos);
-    unfold_fill_dist(hit, rowbest, st.ret_pos, (double) fold_unfold_span + 0.5);
+    // TRIGGER-FIX (3): span-mean replaces the row argmax AND recomputes the
+    // gate distribution over windows; only fall back to the row-level dist when
+    // span-mean is off or could not apply.
+    if (!unfold_apply_span_mean(hit, rowbest, st.ret_pos)) {
+        unfold_fill_dist(hit, rowbest, st.ret_pos, (double) fold_unfold_span + 0.5);
+    }
     return hit;
     }
 #endif
@@ -1816,6 +1987,11 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
         }
     }
     unfold_rowdump(il, rowbest, st.ret_pos);
-    unfold_fill_dist(hit, rowbest, st.ret_pos, (double) fold_unfold_span + 0.5);
+    // TRIGGER-FIX (3): span-mean replaces the row argmax AND recomputes the
+    // gate distribution over windows; only fall back to the row-level dist when
+    // span-mean is off or could not apply.
+    if (!unfold_apply_span_mean(hit, rowbest, st.ret_pos)) {
+        unfold_fill_dist(hit, rowbest, st.ret_pos, (double) fold_unfold_span + 0.5);
+    }
     return hit;
 }
