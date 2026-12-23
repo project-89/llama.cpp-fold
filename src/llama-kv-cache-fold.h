@@ -41,7 +41,9 @@ public:
                       int32_t   fold_rung,
                          bool   fold_unfold      = false,
                         float   fold_unfold_tau  = 0.0f,
-                      int32_t   fold_unfold_span = 0);
+                      int32_t   fold_unfold_span = 0,
+                        float   fold_rope_freq_base  = 0.0f,
+                        float   fold_rope_freq_scale = 0.0f);
 
     ~llama_kv_cache_fold() = default;
 
@@ -133,6 +135,10 @@ public:
 
     // cache wipe (warmup, chunk boundaries) also wipes the fold state
     void clear(bool data) override;
+
+    // synchronized suffix rollback inside exact ring (or full wipe); rejects
+    // mid-sequence holes and removals touching folded bins atomically
+    bool seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) override;
 
     // fold v1 is single-sequence; position edits are unsupported
     void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) override;
@@ -268,6 +274,11 @@ private:
     const bool    fold_unfold      = false;
     const float   fold_unfold_tau  = 0.0f;
     const int32_t fold_unfold_span = 0;
+
+    // Runtime-resolved RoPE base & scale for full-attention layers (matching
+    // model.get_rope_freq_base / get_rope_freq_scale in gemma4-iswa.cpp)
+    const float   fold_rope_freq_base  = 0.0f;
+    const float   fold_rope_freq_scale = 0.0f;
 
     // per-layer roped + L2-normalized retained-key matrix (the brute-force
     // cosine index). rows extended incrementally as retention grows.

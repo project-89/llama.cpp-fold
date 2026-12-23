@@ -40,14 +40,18 @@ llama_kv_cache_fold::llama_kv_cache_fold(
                   int32_t   fold_rung,
                      bool   fold_unfold,
                     float   fold_unfold_tau,
-                  int32_t   fold_unfold_span) :
+                  int32_t   fold_unfold_span,
+                    float   fold_rope_freq_base,
+                    float   fold_rope_freq_scale) :
         llama_kv_cache(model, type_k, type_v, v_trans, offload, unified,
                        kv_size, n_seq_max, n_pad, n_swa, swa_type, filter, reuse),
         fold_exact_window(fold_exact_window),
         fold_rung(fold_rung),
         fold_unfold(fold_unfold),
         fold_unfold_tau(fold_unfold_tau),
-        fold_unfold_span(fold_unfold_span) {
+        fold_unfold_span(fold_unfold_span),
+        fold_rope_freq_base(fold_rope_freq_base),
+        fold_rope_freq_scale(fold_rope_freq_scale) {
     GGML_ASSERT(n_seq_max == 1 && "fold-kv supports only a single sequence");
 
     if (fold_unfold) {
@@ -91,6 +95,84 @@ void llama_kv_cache_fold::clear(bool data) {
     // the epoch invalidates them lazily (checked on next unfold_memo_get)
     // rather than paying to clear every entry here.
     unfold_store_epoch++;
+}
+
+bool llama_kv_cache_fold::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    // Only single-sequence seq 0 (or wildcard seq_id < 0) is tracked in fold_layers.
+    if (seq_id >= 0 && seq_id != 0) {
+        return llama_kv_cache::seq_rm(seq_id, p0, p1);
+    }
+
+    // Full-sequence wipe: clear both cache cells and host fold shadow cleanly.
+    if (p0 <= 0 && p1 < 0) {
+        clear(false);
+        return true;
+    }
+
+    // Nothing captured yet -> delegate cleanly.
+    if (fold_layers.empty()) {
+        return llama_kv_cache::seq_rm(seq_id, p0, p1);
+    }
+
+    // Reject removal while transient stock-mode prefill is uncompacted.
+    if (stock_mode) {
+        LLAMA_LOG_WARN("%s: fold-kv: rejecting seq_rm(%d, %d, %d) during uncompacted stock mode\n",
+                __func__, seq_id, p0, p1);
+        return false;
+    }
+
+    const auto & st0 = fold_layers.begin()->second;
+    if (st0.ring.empty()) {
+        LLAMA_LOG_WARN("%s: fold-kv: rejecting seq_rm(%d, %d, %d) on empty ring with folded state\n",
+                __func__, seq_id, p0, p1);
+        return false;
+    }
+
+    const double ring_lo = st0.ring.front().pos;
+    const double ring_hi = st0.ring.back().pos;
+
+    // Range strictly past current tail -> safe no-op.
+    if (p0 > (llama_pos) ring_hi && (p1 < 0 || p1 >= p0)) {
+        return llama_kv_cache::seq_rm(seq_id, p0, p1);
+    }
+
+    // Only exact-ring suffix rollback ([p0, +inf) with p0 >= ring_lo) preserves
+    // the folded monoid bins and ring-slot modulo invariant cleanly. Mid-sequence
+    // holes or removals reaching into folded bins are rejected atomically.
+    const bool is_suffix = (p1 < 0) || ((double) p1 > ring_hi);
+    if (!is_suffix || (double) p0 < ring_lo) {
+        LLAMA_LOG_WARN("%s: fold-kv: rejecting unsupported seq_rm(%d, %d, %d) (exact ring spans [%.0f, %.0f])\n",
+                __func__, seq_id, p0, p1, ring_lo, ring_hi);
+        return false;
+    }
+
+    if (!llama_kv_cache::seq_rm(seq_id, p0, p1)) {
+        return false;
+    }
+
+    uint64_t removed_0 = 0;
+    for (auto & [il, st] : fold_layers) {
+        uint64_t removed = 0;
+        while (!st.ring.empty() && st.ring.back().pos >= (double) p0) {
+            st.ring.pop_back();
+            removed++;
+        }
+        if (st.total_tokens >= removed) {
+            st.total_tokens -= removed;
+        } else {
+            st.total_tokens = 0;
+        }
+        if (removed_0 == 0) {
+            removed_0 = removed;
+        }
+    }
+    if (fold_tokens_seen >= removed_0) {
+        fold_tokens_seen -= removed_0;
+    } else {
+        fold_tokens_seen = 0;
+    }
+
+    return true;
 }
 
 void llama_kv_cache_fold::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -529,8 +611,8 @@ void llama_kv_cache_fold::host_rope_row(int32_t il, const float * src, float * d
     const int64_t n_dims = hparams.n_rot(il);
     GGML_ASSERT(n_dims == (int64_t) st.d && n_dims % 2 == 0);
 
-    const float freq_base  = hparams.rope_freq_base_train;
-    const float freq_scale = hparams.rope_freq_scale_train;
+    const float freq_base  = fold_rope_freq_base  > 0.0f ? fold_rope_freq_base  : hparams.rope_freq_base_train;
+    const float freq_scale = fold_rope_freq_scale > 0.0f ? fold_rope_freq_scale : hparams.rope_freq_scale_train;
 
     const float * ff = const_cast<llama_kv_cache_fold *>(this)->get_freq_factors(il);
 
@@ -738,10 +820,11 @@ void llama_kv_cache_fold::verify_rr_pipeline(uint32_t cell) {
             ng  += (double) graph[i]*graph[i];
             dot += (double) host[i]*graph[i];
         }
+        const double cos_sim = dot/(sqrt(nh)*sqrt(ng) + 1e-30);
         LLAMA_LOG_INFO("fold-kv: RR/rope pipeline check (%s): layer %d, pos %d, cell %u: max |host - graph| = %.3e, |host| = %.4f, |graph| = %.4f, cos = %.6f\n",
-                what, il, (int) tok.pos, cell, md, sqrt(nh), sqrt(ng), dot/(sqrt(nh)*sqrt(ng) + 1e-30));
+                what, il, (int) tok.pos, cell, md, sqrt(nh), sqrt(ng), cos_sim);
         GGML_UNUSED(mi);
-        if (md > 5e-2f) {
+        if (md > 5e-2f || (nh > 1e-12 && ng > 1e-12 && cos_sim < 0.995)) {
             GGML_ABORT("fold-kv: host rope/RR pipeline DISAGREES with the graph — refusing to upload bins");
         }
     };

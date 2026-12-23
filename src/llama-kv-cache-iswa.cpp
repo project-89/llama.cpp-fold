@@ -33,7 +33,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                  uint32_t   fold_n_batch,
                      bool   fold_unfold,
                     float   fold_unfold_tau,
-                  int32_t   fold_unfold_span) : hparams(model.hparams), unified(unified) {
+                  int32_t   fold_unfold_span,
+                    float   fold_rope_freq_base,
+                    float   fold_rope_freq_scale) : hparams(model.hparams), unified(unified) {
 
     // chain filters
     const layer_filter_cb filter_base = [&](int32_t il) {
@@ -88,7 +90,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                 v_trans, offload, unified, size_fold, n_seq_max, n_pad,
                 0, LLAMA_SWA_TYPE_NONE, filter_base, reuse,
                 fold_exact_window, fold_rung,
-                fold_unfold, fold_unfold_tau, fold_unfold_span);
+                fold_unfold, fold_unfold_tau, fold_unfold_span,
+                fold_rope_freq_base, fold_rope_freq_scale);
     } else {
         LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, size_base);
 
@@ -112,12 +115,13 @@ void llama_kv_cache_iswa::clear(bool data) {
 }
 
 bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
-    bool res = true;
+    // Reject atomically: if the base (e.g. Fold) cache cannot safely remove the
+    // requested range, do NOT mutate kv_swa.
+    if (!kv_base->seq_rm(seq_id, p0, p1)) {
+        return false;
+    }
 
-    res = res & kv_base->seq_rm(seq_id, p0, p1);
-    res = res & kv_swa ->seq_rm(seq_id, p0, p1);
-
-    return res;
+    return kv_swa->seq_rm(seq_id, p0, p1);
 }
 
 void llama_kv_cache_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {

@@ -197,8 +197,14 @@ llama_context::llama_context(
             if (hparams.swa_type == LLAMA_SWA_TYPE_NONE) {
                 throw std::runtime_error("fold-kv requires an iswa (SWA-pattern) model with full-attention base layers");
             }
+            if (model.arch != LLM_ARCH_GEMMA4) {
+                throw std::runtime_error("fold-kv is only implemented for Gemma 4 ISWA graphs (capture unsupported for this model architecture)");
+            }
             if (params.n_seq_max > 1) {
                 throw std::runtime_error("fold-kv supports only a single sequence (n_seq_max = 1)");
+            }
+            if (cparams.yarn_ext_factor != 0.0f) {
+                throw std::runtime_error("fold-kv host RoPE supports plain and linear RoPE scaling only (yarn_ext_factor != 0 is unsupported)");
             }
             if (cparams.fold_exact_window < 256) {
                 LLAMA_LOG_WARN("%s: fold-kv: exact window %u < 256, clamping to 256\n", __func__, cparams.fold_exact_window);

@@ -8979,7 +8979,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 cparams.n_batch,
                                 cparams.fold_unfold,
                                 cparams.fold_unfold_tau,
-                                cparams.fold_unfold_span);
+                                cparams.fold_unfold_span,
+                                cparams.rope_freq_base,
+                                cparams.rope_freq_scale);
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());
 
