@@ -1,3 +1,11 @@
+> **Project 89 Fold-KV Fork (`project-89/llama.cpp-fold`)** — Real-time $W + O(\log T)$ binary-counter monoid KV folding (`--fold-kv`), host-indexed reversible unfold (`--fold-unfold`), and CLR per-layer KV quantization (`--clr-kv`) on top of `llama.cpp`.
+>
+> - **Build, CLI flags, honest Gemma 4 hybrid scope & audited numbers:** see **[`FOLD_RUNTIME_README.md`](FOLD_RUNTIME_README.md)**
+> - **Python HuggingFace reference library & 5-family audited benchmarks (`Qwen3-8B`, `Llama-3-8B`, `Gemma 4 26B`, `Qwen3-30B-A3B`, `DeepSeek-V2-Lite MLA`):** [`project-89/coherence-llm`](https://github.com/project-89/coherence-llm)
+> - **Lean 4 formal proofs (`0 sorry`):** [`project-89/Foundation`](https://github.com/project-89/Foundation)
+
+---
+
 # llama.cpp
 
 ![llama](https://user-images.githubusercontent.com/1991296/230134379-7181e485-c521-4d23-a0d6-f7b3b61ba524.png)
