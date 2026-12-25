@@ -6,64 +6,113 @@
 
 ---
 
+## Live Verified `2K → 1,048,576 (1M)` Flat Inference on Consumer Apple Silicon
+
+Measured live on an **Apple M1 Max MacBook (`64 GB` Unified RAM, Metal)** running official [`ggml-org/gemma-4-26B-A4B-it-GGUF`](https://huggingface.co/ggml-org/gemma-4-26B-A4B-it-GGUF) (`gemma-4-26B-A4B-it-Q4_0.gguf`, `13.61 GiB`, `W = 256`, `-b 2048`, `-n 128`, `swa_full = false`; full JSON receipt in [`coherence-llm/results/llamacpp_fold_1m_apple_silicon.json`](https://github.com/project-89/coherence-llm/blob/main/results/llamacpp_fold_1m_apple_silicon.json)):
+
+### 1. Streaming Throughput & Memory Sweep (`2K → 1,048,576` Tokens)
+
+| Prompt Length $T$ | Arm | Prefill Speed | Decode Speed | Peak Process RSS | Global KV Cells (`Bins`) |
+|---:|---|---:|---:|---:|---:|
+| **2,048** | Stock `llama.cpp` | `1,130.1 t/s` | `25.82 t/s` | `14.41 GiB` | `6,144` |
+| **2,048** | **Fold-KV (`--fold-kv`)** | `553.5 t/s` | **`32.73 t/s`** | **`14.24 GiB`** | `3,072` (`3` bins) |
+| **16,384** | Stock `llama.cpp` | `410.2 t/s` | `26.00 t/s` | `14.76 GiB` | `20,480` |
+| **16,384** | **Fold-KV (`--fold-kv`)** | **`471.9 t/s`** | **`41.35 t/s`** | **`14.46 GiB`** | `3,072` (`6` bins) |
+| **65,536** | Stock `llama.cpp` *(capped)* | `231.2 t/s` | `15.14 t/s` | `15.89 GiB` | `69,632` |
+| **65,536** | **Fold-KV (`--fold-kv`)** | **`454.2 t/s`** (`1.96×`) | **`41.69 t/s`** (`2.75×`) | **`14.50 GiB`** | `3,072` (`8` bins) |
+| **262,144** | **Fold-KV (`--fold-kv`)** | **`445.2 t/s`** | **`40.10 t/s`** | **`14.47 GiB`** | `3,072` (`10` bins) |
+| **524,288** | **Fold-KV (`--fold-kv`)** | **`421.3 t/s`** | **`45.64 t/s`** | **`14.47 GiB`** | `3,072` (`11` bins) |
+| **1,048,576 (`1M`)** | **Fold-KV (`--fold-kv`)** | **`422.0 t/s`** | **`40.07 t/s`** | **`14.50 GiB`** | **`3,072` (`12` bins, `popcount_ok: true`)** |
+
+### 2. Streaming Buried-Needle Recall (`16K → 128K` — Lossy vs. Reversible Unfold)
+
+Exact verbatim passkey recovery (`BLUE-7391`) with `-b 2048 --fold-exact-window 256 --fold-unfold-tau 0.35 --fold-unfold-span 24`:
+
+| Buried Distance | Arm | Exact Match | Prefill Time | Peak Process RSS | Generated Output |
+|---:|---|:---:|---:|---:|---|
+| **16,384** | `--fold-kv` (lossy only) | `MISS` (`0/1`) | `38.3 s` | `14.49 GiB` | `" 045. passphrase: 045."` |
+| **16,384** | **`--fold-kv --fold-unfold`** | **`EXACT HIT`** | `85.1 s` | `15.60 GiB` | `" BLUE-7391. Keep this passphrase safe."` |
+| **65,536** | `--fold-kv` (lossy only) | `MISS` (`0/1`) | `144.0 s` | `14.48 GiB` | `" the vault passphrase. ..."` |
+| **65,536** | **`--fold-kv --fold-unfold`** | **`EXACT HIT`** | `543.2 s` | `20.16 GiB` | `" BLUE-7391. Keep this passphrase safe."` |
+| **131,072 (`128K`)** | `--fold-kv` (lossy only) | `MISS` (`0/1`) | `288.2 s` | `14.49 GiB` | `" the0. thought ..."` |
+| **131,072 (`128K`)** | **`--fold-kv --fold-unfold`** | **`EXACT HIT`** | `1,646.3 s` | `24.18 GiB` | `" BLUE-7391. Keep this passphrase safe."` |
+
+---
+
 ## Radical-Honesty Scope & Architecture Disclosure
 
 We never claim a "magic $O(1)$ general KV cache" that preserves arbitrary buried facts in constant total bytes:
 
-1. **Active GPU/Metal KV vs. Whole-System Memory:**
-   - `--fold-kv` bounds active global-layer KV slots to exact sinks + exact sliding window $W$ + $\le \lfloor \log_2 M \rfloor + 1$ octave-aged monoid summary bins (`W + O(log T)`).
-   - Lossy summaries alone **cannot** recover arbitrary buried passkeys or exact strings (proven theoretically and empirically in our Knife-Edge study: [`coherence-llm/papers/knife_edge/`](https://github.com/project-89/coherence-llm/tree/main/papers/knife_edge)).
-   - Adding `--fold-unfold` retains an exact host-side cold mirror + BLAS cosine index (`O(T)` host RAM) and dynamically re-uploads matching $\pm\text{span}$ windows back into active KV while subtracting their moments from the owning summary bin (**exact monoid inverse, zero double-counting**).
+1. **Active Accelerator KV vs. Whole-System Host Memory:**
+   - `--fold-kv` bounds active global-layer KV slots to exact sliding window $W$ + $\le \lfloor \log_2 M \rfloor + 1$ octave-aged monoid summary bins (`W + O(log T)`, up to `2^24 = 16M` tokens in `FOLD_BINS_MAX = 24` bin cells). That is what delivers **flat `14.50 GiB` RSS, flat `422 t/s` prefill, and flat `40.07 t/s` decode all the way to `1,048,576` tokens** above.
+   - As proven in Table 2 above and in [`coherence-llm/papers/knife_edge/`](https://github.com/project-89/coherence-llm/tree/main/papers/knife_edge), **lossy summaries alone drop arbitrary buried passkeys (`0/3`)**.
+   - Adding `--fold-unfold` achieves **`3/3 (100%)` exact verbatim recovery up to `131,072 (128K)` tokens** by keeping an exact host-side cold mirror + BLAS cosine index (`O(T)` host RAM) and dynamically unfolding matching $\pm\text{span}$ windows back into the active ring while subtracting their moments from the owning summary bin (**exact monoid inverse, zero double-counting**).
+   - **Transparent current C++ bottleneck:** In Table 2, `--fold-unfold` currently stores its host mirror in FP16 and runs linear BLAS cosine scans per streaming chunk, so host RSS grows from `14.5 → 24.2 GiB` and prefill grows `85s → 1,646s` at `128K`. Porting our Python reference's **3-bit KIVI cold archive (`~5×` smaller host RAM) + `SphericalIVFIndex` sub-linear clustering** from [`project-89/coherence-llm`](https://github.com/project-89/coherence-llm) into C++ is the top roadmap item.
 2. **Current Model Admission Gate (Fail-Closed):**
    - `fold-kv` currently targets **Gemma 4 ISWA hybrid graphs** (`LLM_ARCH_GEMMA4`), single-sequence (`n_seq_max = 1`), with plain or linear RoPE scaling (`yarn_ext_factor == 0`).
-   - Unsupported architectures, multi-sequence slots, YaRN RoPE, and unsupported state-I/O paths (`/slots save|restore`, server prompt cache) fail closed with explicit error messages instead of silently corrupting KV state (verified by `tests/test-fold-runtime-hazards.cpp`).
+   - Unsupported architectures, multi-sequence slots, YaRN RoPE, and unsupported state-I/O paths (`/slots save|restore`, server prompt cache) fail closed with explicit error messages instead of silently corrupting KV state — verified live via `ctest -R "test-fold"` (`2/2 PASS`: `test-fold-state` & `test-fold-runtime-hazards`).
 3. **Hybrid Layer Disclosure:**
-   - On **Gemma 4 26B-A4B**, `5/30` layers are full-attention (folded by `--fold-kv`) and `25/30` layers are native sliding-window attention (SWA). Flat decode throughput and flat RSS from `2K → 524K` (`swa_full=false`) are therefore a combined effect of Fold-KV on global layers and native SWA on local layers.
+   - On **Gemma 4 26B-A4B**, `5/30` layers are full-attention (folded by `--fold-kv`) and `25/30` layers are native sliding-window attention (SWA). Flat `2K → 1,048,576` scaling (`swa_full=false`) is therefore a joint property of Fold-KV on all global layers plus native SWA on local layers.
+
+For multi-family HuggingFace benchmarks across **5 model families up to 30.5B** (`Qwen3-8B`, `Qwen2.5-7B`, `Llama-3-8B`, `Gemma 4 26B`, `Qwen3-30B-A3B`, `DeepSeek-V2-Lite MLA`) with 3-bit KIVI cold archives, `SphericalIVFIndex`, verbatim independent audits, and `0 sorry` Lean 4 proofs, see [`project-89/coherence-llm`](https://github.com/project-89/coherence-llm).
 
 ---
 
-## Audited Measurements (Gemma 4 26B Hybrid, Apple Silicon Metal)
+## Try It Yourself on Your Own Hardware & Larger Local Models!
 
-| Metric | Measured Result | Explicit Scope & Accounting |
-|---|---|---|
-| **Decode throughput (`2K → 524K`)** | **Flat `44.5–46 tok/s`** | Gemma 4 26B hybrid (`5/30` global folded + `25/30` native SWA, `swa_full=false`) |
-| **Process RSS (`2K → 524K`)** | **Flat `13.2 GB RSS`** (lossy `--fold-kv`; ~`1M` noisy) | `--fold-unfold` adds `O(T)` host-side exact retention mirror + cosine index |
-| **Short-context parity (`T <= W`)** | **Byte-identical** to stock `llama.cpp` | Zero drift before eviction window is exceeded |
-| **Buried-needle recall (`--fold-unfold`)** | Matches stock needle ceiling (**`6/9` exact**, **`9/9` first-token**; `Ahab@16K_k3` **`9/9`**) | BLAS cosine index + bin-mass suppression (exact monoid inverse) |
-| **Runtime safety tests** | `test-fold-state` + `test-fold-runtime-hazards` | Enforces Gemma 4 admission gate, host RoPE parity, and atomic `seq_rm` |
+We explicitly invite developers and researchers to **reproduce these numbers, stress-test longer contexts (`256K → 1M+`), and try larger Gemma 4 checkpoints** (or open a PR porting `llama_kv_cache_fold` to dense all-global architectures like Qwen / Llama / Mistral!):
 
-For multi-family HuggingFace benchmarks across **5 model families up to 30.5B** (`Qwen3-8B`, `Llama-3-8B`, `Gemma 4 26B`, `Qwen3-30B-A3B`, `DeepSeek-V2-Lite MLA`) with verbatim independent adversarial audits and `0 sorry` Lean 4 proofs, see [`project-89/coherence-llm`](https://github.com/project-89/coherence-llm).
+### 1. Build from Source
 
----
-
-## Build from Source
-
-### Apple Silicon (Metal)
+**Apple Silicon (Metal):**
 ```bash
-cmake -B build -DGGML_METAL=ON -DLLAMA_BUILD_TESTS=ON
+cmake -B build -DGGML_METAL=ON -DLLAMA_BUILD_TESTS=ON -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF
 cmake --build build --config Release -j --target llama-cli llama-server llama-fold-bench test-fold-state test-fold-runtime-hazards
 ```
 
-### NVIDIA GPU (CUDA)
+**NVIDIA GPU (CUDA):**
 ```bash
 cmake -B build -DGGML_CUDA=ON -DLLAMA_BUILD_TESTS=ON
 cmake --build build --config Release -j --target llama-cli llama-server llama-fold-bench test-fold-state test-fold-runtime-hazards
 ```
 
-### CPU-Only (Quick Test)
+**CPU-Only:**
 ```bash
 cmake -B build -DLLAMA_BUILD_TESTS=ON
 cmake --build build --config Release -j --target llama-cli llama-fold-bench test-fold-state test-fold-runtime-hazards
 ```
 
-### Run Fold-KV Unit & Hazard Regression Tests
+### 2. Verify C++ Fold-KV Unit & Runtime Hazard Regression Tests
 ```bash
 ctest --test-dir build -R "test-fold" --output-on-failure
 ```
 
+### 3. Run Interactive Chat or Reproduce the `1M`-Token Sweep Locally
+
+```bash
+# Interactive chat with Gemma 4 26B-A4B + reversible unfold
+./build/bin/llama-cli \
+  -m gemma-4-26B-A4B-it-Q4_0.gguf \
+  --fold-kv --fold-exact-window 256 \
+  --fold-unfold --fold-unfold-tau 0.52 --fold-unfold-span 16
+
+# Streaming 1,048,576 (1M) token flat-inference probe
+./build/bin/llama-fold-bench \
+  -m gemma-4-26B-A4B-it-Q4_0.gguf \
+  -f long_document.txt --prefill 1048576 -b 2048 -n 128 -c 1052672 \
+  --fold-kv --fold-exact-window 256
+
+# Streaming 128K buried-needle recall probe with reversible unfold
+./build/bin/llama-fold-bench \
+  -m gemma-4-26B-A4B-it-Q4_0.gguf \
+  -f long_document.txt --needle --needle-dist 131072 -b 2048 --needle-decode 16 \
+  --fold-kv --fold-exact-window 256 \
+  --fold-unfold --fold-unfold-tau 0.35 --fold-unfold-span 24
+```
+
 ---
 
-## CLI Usage & Flags
+## CLI Flags Reference
 
 All `--fold-*` flags work across `llama-cli`, `llama-server`, and `llama-fold-bench`:
 
@@ -77,38 +126,14 @@ All `--fold-*` flags work across `llama-cli`, `llama-server`, and `llama-fold-be
 | `--fold-unfold-span N` | `16` | Number of `±N` neighbor tokens re-uploaded around an unfold hit |
 | `--clr-kv` | `off` | Enable CLR per-layer KV quantization types from GGUF metadata or sidecar |
 
-### Example: Interactive Chat with Reversible Fold-KV
-```bash
-./build/bin/llama-cli \
-  -m /path/to/gemma-4-26b-a4b.gguf \
-  --fold-kv --fold-exact-window 256 \
-  --fold-unfold --fold-unfold-tau 0.52 --fold-unfold-span 16
-```
-
-### Example: Long-Context Streaming Throughput & Needle Benchmark (`llama-fold-bench`)
-```bash
-# Streaming long-context latency probe (flat decode throughput)
-./build/bin/llama-fold-bench \
-  -m /path/to/gemma-4-26b-a4b.gguf \
-  -f long_book.txt --prefill 32768 -b 512 -n 256 \
-  --fold-kv --fold-exact-window 256
-
-# Buried-needle recall probe with reversible unfold
-./build/bin/llama-fold-bench \
-  -m /path/to/gemma-4-26b-a4b.gguf \
-  --needle --needle-dist 16384 --needle-decode 16 \
-  --fold-kv --fold-exact-window 256 \
-  --fold-unfold --fold-unfold-tau 0.35 --fold-unfold-span 24
-```
-
 ---
 
 ## Core Fold-KV Source Files
 
 - `src/llama-fold-state.h` — Host-side additive binary-counter (LSM) monoid bin state, `+log(mass)` readout, and exact monoid-inverse unfold math
 - `src/llama-kv-cache-fold.h` / `src/llama-kv-cache-fold.cpp` — `llama_kv_cache_fold` ISWA global-layer implementation, BLAS unfold index, host RoPE parity, and synchronized `seq_rm`
-- `tools/fold-bench/fold-bench.cpp` — Latency, teacher-forced logit parity, and buried-needle harness
-- `tests/test-fold-state.cpp` & `tests/test-fold-runtime-hazards.cpp` — Unit & runtime safety regression tests
+- `tools/fold-bench/fold-bench.cpp` — Streaming flat-throughput, teacher-forced logit parity, RSS telemetry, and streaming buried-needle harness
+- `tests/test-fold-state.cpp` & `tests/test-fold-runtime-hazards.cpp` — Unit & runtime safety regression tests (`2/2 PASS`)
 
 ---
 

@@ -26,6 +26,20 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+static double peak_rss_mib() {
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return -1.0;
+#if defined(__APPLE__)
+    return (double) ru.ru_maxrss / (1024.0 * 1024.0);
+#else
+    return (double) ru.ru_maxrss / 1024.0;
+#endif
+}
+#else
+static double peak_rss_mib() { return -1.0; }
+#endif
 
 int main(int argc, char ** argv) {
     std::string model_path;
@@ -108,12 +122,11 @@ int main(int argc, char ** argv) {
 
     llama_context_params cparams = llama_context_default_params();
     if (needle_mode) {
-        // size for one exact prefill of the whole needle sequence
-        n_ctx = needle_dist + 2048;
+        n_ctx = std::max(n_ctx, needle_dist + needle_pre + 2048);
     }
     cparams.n_ctx    = n_ctx;
-    cparams.n_batch  = needle_mode ? (uint32_t) (needle_dist + 1024)
-                     : n_batch_cli > 0 ? (uint32_t) n_batch_cli
+    cparams.n_batch  = n_batch_cli > 0 ? (uint32_t) n_batch_cli
+                     : needle_mode     ? (uint32_t) (needle_dist + 1024)
                                        : (uint32_t) std::max(512, n_prompt); // default: ONE llama_decode call
     cparams.n_ubatch = 512;
     cparams.n_seq_max = 1;
@@ -170,11 +183,16 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "fold-bench needle: dist=%d ctx=%d (pre=%d needle=%zu gap=%d) q=%zu, fold=%d unfold=%d\n",
                 needle_dist, L, pre, ntoks.size(), gap, qtoks.size(), (int) fold_kv, (int) fold_unfold);
 
-        // exact prefill of the context (fold arm harvests + compacts)
-        {
-            llama_batch b = llama_batch_get_one(seq.data(), L);
-            if (llama_decode(ctx, b)) { fprintf(stderr, "needle prefill failed\n"); return 1; }
+        // prefill context (single call by default; chunked streaming with -b)
+        const int n_step = n_batch_cli > 0 ? n_batch_cli : L;
+        auto tn0 = std::chrono::steady_clock::now();
+        for (int off = 0; off < L; off += n_step) {
+            const int n = std::min(n_step, L - off);
+            llama_batch b = llama_batch_get_one(seq.data() + off, n);
+            if (llama_decode(ctx, b)) { fprintf(stderr, "needle prefill failed at offset %d\n", off); return 1; }
         }
+        auto tn1 = std::chrono::steady_clock::now();
+        const double needle_prefill_s = std::chrono::duration<double>(tn1 - tn0).count();
         // feed the question token-by-token (triggers unfold on the needle)
         for (size_t i = 0; i < qtoks.size(); ++i) {
             llama_batch b = llama_batch_get_one(&qtoks[i], 1);
@@ -202,9 +220,9 @@ int main(int argc, char ** argv) {
         const bool first = ans.find("BLUE") != std::string::npos;
         const bool exact = ans.find("BLUE-7391") != std::string::npos || ans.find("BLUE - 7391") != std::string::npos
                         || (first && ans.find("7391") != std::string::npos);
-        printf("NEEDLE dist=%d arm=%s: exact=%d first=%d answer=\"%s\"\n",
+        printf("NEEDLE dist=%d arm=%s: exact=%d first=%d prefill_s=%.2f peak_rss_mib=%.1f answer=\"%s\"\n",
                needle_dist, fold_kv ? (fold_unfold ? "unfold" : "fold") : "stock",
-               (int) exact, (int) first, ans.c_str());
+               (int) exact, (int) first, needle_prefill_s, peak_rss_mib(), ans.c_str());
         llama_free(ctx); llama_model_free(model); llama_backend_free();
         return 0;
     }
@@ -280,8 +298,8 @@ int main(int argc, char ** argv) {
 
         auto t_dec1 = std::chrono::steady_clock::now();
         const double dec_s = std::chrono::duration<double>(t_dec1 - t_dec0).count();
-        printf("fold-bench: decode %d tokens @ ctx %d..%d: %.3f s (%.2f t/s)\n",
-               n_decode, n_prompt, pos, dec_s, n_decode/dec_s);
+        printf("fold-bench: decode %d tokens @ ctx %d..%d: %.3f s (%.2f t/s) peak_rss_mib=%.1f\n",
+               n_decode, n_prompt, pos, dec_s, n_decode/dec_s, peak_rss_mib());
     }
 
     llama_free(ctx);

@@ -1,7 +1,7 @@
 > **Project 89 Fold-KV Fork (`project-89/llama.cpp-fold`)** — Real-time $W + O(\log T)$ binary-counter monoid KV folding (`--fold-kv`), host-indexed reversible unfold (`--fold-unfold`), and CLR per-layer KV quantization (`--clr-kv`) on top of `llama.cpp`.
 >
-> - **Build, CLI flags, honest Gemma 4 hybrid scope & audited numbers:** see **[`FOLD_RUNTIME_README.md`](FOLD_RUNTIME_README.md)**
-> - **Python HuggingFace reference library & 5-family audited benchmarks (`Qwen3-8B`, `Llama-3-8B`, `Gemma 4 26B`, `Qwen3-30B-A3B`, `DeepSeek-V2-Lite MLA`):** [`project-89/coherence-llm`](https://github.com/project-89/coherence-llm)
+> - **Verified live up to `1,048,576` (`1M`) tokens** on an Apple M1 Max (`64 GB`) running Gemma 4 26B-A4B (`Q4_0`): flat **`422 t/s` prefill**, flat **`40.07 t/s` decode**, flat **`14.50 GiB` RSS** (`12` bins, lossy `--fold-kv`), plus **`3/3 (100%)` exact verbatim buried-needle recovery up to `131,072` (`128K`) tokens** with `--fold-unfold` (full tables, hybrid scope & whole-memory caveats in **[`FOLD_RUNTIME_README.md`](FOLD_RUNTIME_README.md)**).
+> - **Python HuggingFace reference library & 5-family audited benchmarks (`Qwen3-8B`, `Qwen2.5-7B`, `Llama-3-8B`, `Gemma 4 26B`, `Qwen3-30B-A3B`, `DeepSeek-V2-Lite MLA`):** [`project-89/coherence-llm`](https://github.com/project-89/coherence-llm)
 > - **Lean 4 formal proofs (`0 sorry`):** [`project-89/Foundation`](https://github.com/project-89/Foundation)
 
 ---
