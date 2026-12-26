@@ -37,11 +37,29 @@ Exact verbatim passkey recovery (`BLUE-7391`) with `-b 2048 --fold-exact-window 
 | **131,072 (`128K`)** | `--fold-kv` (lossy only) | `MISS` (`0/1`) | `288.2 s` | `14.49 GiB` | `" the0. thought ..."` |
 | **131,072 (`128K`)** | **`--fold-kv --fold-unfold`** | **`EXACT HIT`** | `1,646.3 s` | `24.18 GiB` | `" BLUE-7391. Keep this passphrase safe."` |
 
+### 3. Real PG-19 Book Teacher-Forced NLL & Non-Collapse Audit (`2K → 1,048,576` Tokens)
+
+To check whether `262K–1M` flat throughput hides numerical NaNs or catastrophic logit divergence beyond Gemma 4's native `n_ctx_train = 262,144`, we ran `llama-fold-bench --tf 256` (256 teacher-forced continuation tokens + 48-token post-TF greedy continuation) on **22 real full-length PG-19 validation novels** (`ggml-org/gemma-4-26B-A4B-it-GGUF`, `Q4_0`, `W = 256`, `-b 2048`; raw receipt: [`coherence-llm/results/llamacpp_fold_pg19_ppl_1m_apple_silicon.json`](https://github.com/project-89/coherence-llm/blob/main/results/llamacpp_fold_pg19_ppl_1m_apple_silicon.json)):
+
+| Prompt Length $T$ | Native `256K` Multiple | Arm | Prefill Speed | Teacher-Forced NLL (`256` tok) | Finite Logits (`0` NaN/Inf) | Post-TF Decode Speed | Peak RSS (`Bins`) |
+|---:|---:|---|---:|---:|:---:|---:|---:|
+| **2,048** | `0.008×` | Stock / **Fold-KV** | `1,189.8` / `855.8 t/s` | `7.58` / **`6.78`** | `256/256` / `256/256` | `65.18` / `61.57 t/s` | `14.55` / `14.29 GiB` (`3`) |
+| **16,384** | `0.062×` | Stock / **Fold-KV** | `656.1` / **`732.2 t/s`** | `8.70` / **`8.27`** | `256/256` / `256/256` | `55.97` / **`65.77 t/s`** | `14.90` / `14.55 GiB` (`6`) |
+| **65,536** | `0.25×` | Stock / **Fold-KV** | `312.9` / **`735.7 t/s`** | **`6.36`** / `6.71` | `256/256` / `256/256` | `34.14` / **`64.15 t/s`** | `16.00` / `14.55 GiB` (`8`) |
+| **262,144 (`256K`)** | **`1.0×`** | **Fold-KV** | **`617.0 t/s`** | `8.82` | **`256/256`** (`0` nonfinite) | **`54.72 t/s`** | **`14.55 GiB`** (`10`) |
+| **524,288 (`512K`)** | **`2.0×`** | **Fold-KV** | **`608.7 t/s`** | `7.72` | **`256/256`** (`0` nonfinite) | **`49.15 t/s`** | **`14.56 GiB`** (`11`) |
+| **1,048,576 (`1M`)** | **`4.0×`** | **Fold-KV** | **`610.3 t/s`** | `9.06` | **`256/256`** (`0` nonfinite) | **`45.72 t/s`** | **`14.59 GiB`** (`12`, `popcount_ok: true`) |
+
+- **Honest `-it` checkpoint diagnostic (do NOT overclaim):** This audit verifies **zero NaN/Inf blowup, flat `14.59 GiB` RSS, and bounded finite logits out to `4×` native context (`1M` tokens)**, *not* fluent long-book prose generation at `1M`. Feeding raw untemplated 19th-century PG-19 books into an instruction-tuned (`-it`) Gemma 4 checkpoint triggers high baseline NLL (`6.4–8.7`) and `<|channel>thought` / `la de de` repetition loops **even in Stock `llama.cpp` at `16K`** (`NLL = 8.70`, `distinct4 = 0.178`). Measuring clean generative perplexity past `256K` requires a non-IT base GGUF (or chat-templated long-document prompts) plus porting `coherence-llm`'s content-frame RoPE position re-basing (`rebase_positions=True`) into `llama.cpp-fold`.
+
 ---
 
 ## Radical-Honesty Scope & Architecture Disclosure
 
-We never claim a "magic $O(1)$ general KV cache" that preserves arbitrary buried facts in constant total bytes:
+We never claim a "magic $O(1)$ general KV cache" that preserves arbitrary buried facts in constant total bytes, and we explicitly separate the **two distinct memory engines** across our repos so they are never conflated:
+
+- **Engine B — This repo (`llama.cpp-fold`) & `coherence_llm.memory.MonoidFoldCache`:** Uses **binary-counter (LSM) monoid summary bins** (`W + O(log T)`) + an optional **FP16 host cold mirror** (`--fold-unfold`) with **exact monoid-inverse moment subtraction and bin suppression** (`bin_log_mass[b] = -INFINITY`). *Does NOT use 3-bit KIVI.*
+- **Engine A — `coherence_llm.memory.FoldKVCache` (`M7+M8` in `project-89/coherence-llm`):** Uses **paged virtual memory** (exact window + **3-bit KIVI** cold blocks + **4-bit clean pre-RoPE IR centroid radar** + optional `SphericalIVFIndex` + `rebase_positions=True`). *Has ZERO monoid bins and ZERO bin subtraction.*
 
 1. **Active Accelerator KV vs. Whole-System Host Memory:**
    - `--fold-kv` bounds active global-layer KV slots to exact sliding window $W$ + $\le \lfloor \log_2 M \rfloor + 1$ octave-aged monoid summary bins (`W + O(log T)`, up to `2^24 = 16M` tokens in `FOLD_BINS_MAX = 24` bin cells). That is what delivers **flat `14.50 GiB` RSS, flat `422 t/s` prefill, and flat `40.07 t/s` decode all the way to `1,048,576` tokens** above.

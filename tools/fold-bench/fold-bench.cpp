@@ -20,11 +20,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 #if !defined(_WIN32)
 #include <sys/resource.h>
@@ -244,7 +247,7 @@ int main(int argc, char ** argv) {
     fflush(stdout);
 
     if (n_tf > 0) {
-        // teacher-forced continuation with logits dump
+        // teacher-forced continuation with exact NLL/PPL + optional logits dump
         FILE * fout = nullptr;
         if (!dump_path.empty()) {
             fout = fopen(dump_path.c_str(), "wb");
@@ -252,38 +255,127 @@ int main(int argc, char ** argv) {
             int32_t hdr[2] = { n_tf, nv };
             fwrite(hdr, sizeof(int32_t), 2, fout);
         }
+        double sum_nll = 0.0;
+        int n_top1 = 0;
+        int n_finite = 0;
         for (int t = 0; t < n_tf; ++t) {
             const float * logits = llama_get_logits_ith(ctx, -1);
             if (fout) fwrite(logits, sizeof(float), nv, fout);
+            const llama_token target = tf_toks[t];
+            float max_l = logits[0];
+            int argmax_id = 0;
+            bool finite_row = true;
+            for (int i = 0; i < nv; ++i) {
+                if (!std::isfinite(logits[i])) { finite_row = false; break; }
+                if (logits[i] > max_l) { max_l = logits[i]; argmax_id = i; }
+            }
+            if (finite_row && target >= 0 && target < nv) {
+                double sum_exp = 0.0;
+                for (int i = 0; i < nv; ++i) {
+                    sum_exp += std::exp((double) logits[i] - (double) max_l);
+                }
+                const double log_z = (double) max_l + std::log(sum_exp);
+                sum_nll += log_z - (double) logits[target];
+                if (argmax_id == target) n_top1++;
+                n_finite++;
+            }
             llama_batch b = llama_batch_get_one(&tf_toks[t], 1);
             if (llama_decode(ctx, b)) { fprintf(stderr, "tf decode failed at step %d\n", t); return 1; }
         }
         if (fout) fclose(fout);
-        printf("fold-bench: teacher-forced %d steps done%s%s\n", n_tf,
+        const double mean_nll = n_finite > 0 ? sum_nll / (double) n_finite : 999.0;
+        const double ppl = mean_nll < 80.0 ? std::exp(mean_nll) : 1e35;
+        const double top1 = n_finite > 0 ? (double) n_top1 / (double) n_finite : 0.0;
+        // Also run a short 48-token greedy continuation right after teacher-forcing to verify non-collapse in one pass
+        std::vector<llama_token> tf_gen;
+        std::string tf_prev;
+        int tf_nonfin = 0;
+        llama_token cur_g = 0;
+        {
+            const float * lg = llama_get_logits_ith(ctx, -1);
+            float best = lg[0];
+            for (int i = 1; i < nv; ++i) {
+                if (!std::isfinite(lg[i])) { tf_nonfin++; break; }
+                if (lg[i] > best) { best = lg[i]; cur_g = i; }
+            }
+        }
+        auto td0 = std::chrono::steady_clock::now();
+        const int n_post_gen = 48;
+        for (int g = 0; g < n_post_gen; ++g) {
+            tf_gen.push_back(cur_g);
+            if (tf_prev.size() < 220) {
+                char piece[256];
+                int np = llama_token_to_piece(vocab, cur_g, piece, sizeof(piece), 0, false);
+                if (np > 0) tf_prev.append(piece, np);
+            }
+            llama_batch bg = llama_batch_get_one(&cur_g, 1);
+            if (llama_decode(ctx, bg)) break;
+            const float * lg = llama_get_logits_ith(ctx, -1);
+            llama_token nx = 0; float best = lg[0];
+            for (int i = 1; i < nv; ++i) {
+                if (!std::isfinite(lg[i])) { tf_nonfin++; break; }
+                if (lg[i] > best) { best = lg[i]; nx = i; }
+            }
+            cur_g = nx;
+        }
+        auto td1 = std::chrono::steady_clock::now();
+        const double post_tps = tf_gen.size() / std::max(1e-6, std::chrono::duration<double>(td1 - td0).count());
+        double tf_d4 = 1.0;
+        if (tf_gen.size() >= 4) {
+            std::set<std::tuple<llama_token, llama_token, llama_token, llama_token>> s4;
+            for (size_t i = 0; i + 3 < tf_gen.size(); ++i) {
+                s4.emplace(tf_gen[i], tf_gen[i+1], tf_gen[i+2], tf_gen[i+3]);
+            }
+            tf_d4 = (double) s4.size() / (double) (tf_gen.size() - 3);
+        }
+        std::string safe_tf_prev;
+        for (char c : tf_prev) {
+            if (c == '\n' || c == '\r' || c == '\t') safe_tf_prev.push_back(' ');
+            else if (c == '"') safe_tf_prev.push_back('\'');
+            else if ((unsigned char) c >= 32) safe_tf_prev.push_back(c);
+        }
+        printf("fold-bench: teacher-forced %d steps done nll=%.4f ppl=%.3f top1=%.4f finite=%d/%d post_tps=%.2f distinct4=%.3f nonfinite=%d peak_rss_mib=%.1f preview=\"%s\"%s%s\n",
+               n_tf, mean_nll, ppl, top1, n_finite, n_tf, post_tps, tf_d4, tf_nonfin, peak_rss_mib(), safe_tf_prev.c_str(),
                dump_path.empty() ? "" : ", logits -> ", dump_path.c_str());
     } else {
-        // greedy decode loop with per-bucket timing + overall summary
+        // greedy decode loop with per-bucket timing + non-collapse text & repetition audit
         const int bucket = 512;
         int pos = n_prompt;
         auto t0 = std::chrono::steady_clock::now();
         const auto t_dec0 = t0;
         int bucket_start_pos = pos;
+        std::vector<llama_token> gen_toks;
+        gen_toks.reserve(n_decode);
+        std::string gen_preview;
+        int n_nonfinite = 0;
 
         llama_token cur = 0;
         {
             const float * logits = llama_get_logits_ith(ctx, -1);
             cur = 0; float best = logits[0];
-            for (int i = 1; i < nv; ++i) if (logits[i] > best) { best = logits[i]; cur = i; }
+            for (int i = 1; i < nv; ++i) {
+                if (!std::isfinite(logits[i])) { n_nonfinite++; break; }
+                if (logits[i] > best) { best = logits[i]; cur = i; }
+            }
         }
 
         for (int t = 0; t < n_decode; ++t) {
+            gen_toks.push_back(cur);
+            if (gen_preview.size() < 240) {
+                char piece[256];
+                int np = llama_token_to_piece(vocab, cur, piece, sizeof(piece), 0, false);
+                if (np > 0) gen_preview.append(piece, np);
+            }
             llama_batch b = llama_batch_get_one(&cur, 1);
             if (llama_decode(ctx, b)) { fprintf(stderr, "decode failed at pos %d\n", pos); return 1; }
             pos++;
 
             const float * logits = llama_get_logits_ith(ctx, -1);
             llama_token next = 0; float best = logits[0];
-            for (int i = 1; i < nv; ++i) if (logits[i] > best) { best = logits[i]; next = i; }
+            for (int i = 1; i < nv; ++i) {
+                if (!std::isfinite(logits[i])) { n_nonfinite++; break; }
+                if (logits[i] > best) { best = logits[i]; next = i; }
+            }
             cur = next;
 
             if ((pos - n_prompt) % bucket == 0) {
@@ -298,8 +390,22 @@ int main(int argc, char ** argv) {
 
         auto t_dec1 = std::chrono::steady_clock::now();
         const double dec_s = std::chrono::duration<double>(t_dec1 - t_dec0).count();
-        printf("fold-bench: decode %d tokens @ ctx %d..%d: %.3f s (%.2f t/s) peak_rss_mib=%.1f\n",
-               n_decode, n_prompt, pos, dec_s, n_decode/dec_s, peak_rss_mib());
+        double distinct4 = 1.0;
+        if (gen_toks.size() >= 4) {
+            std::set<std::tuple<llama_token, llama_token, llama_token, llama_token>> s4;
+            for (size_t i = 0; i + 3 < gen_toks.size(); ++i) {
+                s4.emplace(gen_toks[i], gen_toks[i+1], gen_toks[i+2], gen_toks[i+3]);
+            }
+            distinct4 = (double) s4.size() / (double) (gen_toks.size() - 3);
+        }
+        std::string safe_prev;
+        for (char c : gen_preview) {
+            if (c == '\n' || c == '\r' || c == '\t') safe_prev.push_back(' ');
+            else if (c == '"') safe_prev.push_back('\'');
+            else if ((unsigned char) c >= 32) safe_prev.push_back(c);
+        }
+        printf("fold-bench: decode %d tokens @ ctx %d..%d: %.3f s (%.2f t/s) peak_rss_mib=%.1f distinct4=%.3f nonfinite=%d preview=\"%s\"\n",
+               n_decode, n_prompt, pos, dec_s, n_decode/dec_s, peak_rss_mib(), distinct4, n_nonfinite, safe_prev.c_str());
     }
 
     llama_free(ctx);
