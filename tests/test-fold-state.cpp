@@ -207,10 +207,157 @@ static void test_python_cross_check() {
     });
 }
 
+static void test_kivi3_pack_unpack_and_compression_ratio() {
+    // 1. Exact round-trip fidelity + bit-exact monoid invariance across aligned & unaligned head dims
+    for (uint32_t d : {6u, 12u, 64u, 128u, 512u}) {
+        const uint32_t n_kv = 2, W = 8, T = 40;
+        lcg_t rng(900 + d);
+        std::vector<float> K, V;
+        fill_kv(rng, n_kv, d, T, K, V);
+
+        llama_fold_layer_state st_f16, st_q3;
+        st_f16.init(n_kv, d, W, true);
+        st_f16.retain = true;
+        st_f16.retain_kivi3 = false;
+
+        st_q3.init(n_kv, d, W, true);
+        st_q3.retain = true;
+        st_q3.retain_kivi3 = true;
+
+        for (uint32_t t = 0; t < T; ++t) {
+            st_f16.append(&K[(size_t) t * n_kv * d], &V[(size_t) t * n_kv * d], (double) t);
+            st_q3.append(&K[(size_t) t * n_kv * d], &V[(size_t) t * n_kv * d], (double) t);
+        }
+
+        // Monoid bins MUST be bit-exact identical regardless of retention codec!
+        CHECK(st_f16.bins.size() == st_q3.bins.size());
+        for (size_t b = 0; b < st_f16.bins.size(); ++b) {
+            CHECK(st_f16.bins[b].mass == st_q3.bins[b].mass);
+            for (size_t j = 0; j < st_f16.bins[b].sum_k.size(); ++j) {
+                CHECK(st_f16.bins[b].sum_k[j] == st_q3.bins[b].sum_k[j]);
+                CHECK(st_f16.bins[b].sum_v[j] == st_q3.bins[b].sum_v[j]);
+                CHECK(st_f16.bins[b].sum_k2[j] == st_q3.bins[b].sum_k2[j]);
+            }
+        }
+
+        // Verify unpacked 3-bit KIVI rows achieve high cosine similarity (> 0.985) and bounded quantization step error
+        CHECK(st_q3.n_retained() == T - W);
+        std::vector<float> k_rec, v_rec;
+        for (size_t r = 0; r < st_q3.n_retained(); ++r) {
+            st_q3.get_retained_kv(r, k_rec, v_rec);
+            const float * k_orig = &K[r * n_kv * d];
+            const float * v_orig = &V[r * n_kv * d];
+            double dot_k = 0.0, nk1 = 0.0, nk2 = 0.0, max_ek = 0.0;
+            double dot_v = 0.0, nv1 = 0.0, nv2 = 0.0, max_ev = 0.0;
+            for (size_t i = 0; i < (size_t) n_kv * d; ++i) {
+                dot_k += (double) k_orig[i] * k_rec[i];
+                nk1   += (double) k_orig[i] * k_orig[i];
+                nk2   += (double) k_rec[i]  * k_rec[i];
+                max_ek = std::max(max_ek, (double) std::fabs(k_orig[i] - k_rec[i]));
+                dot_v += (double) v_orig[i] * v_rec[i];
+                nv1   += (double) v_orig[i] * v_orig[i];
+                nv2   += (double) v_rec[i]  * v_rec[i];
+                max_ev = std::max(max_ev, (double) std::fabs(v_orig[i] - v_rec[i]));
+            }
+            const double cos_k = dot_k / (std::sqrt(nk1 * nk2) + 1e-12);
+            const double cos_v = dot_v / (std::sqrt(nv1 * nv2) + 1e-12);
+            CHECK(cos_k > 0.98);
+            CHECK(cos_v > 0.98);
+            // Input in [-1, 1], range <= 2.0 -> 3-bit step <= 2/7 = 0.286 -> max half-step error <= 0.16
+            CHECK(max_ek < 0.18);
+            CHECK(max_ev < 0.18);
+        }
+    }
+
+    // 2. Verify real >= 4.5x host cold RAM savings at Qwen-like head shape (n_kv=4, d=128, M=2048)
+    const uint32_t n_kv = 4, d = 128, W = 16, T = 2064;
+    llama_fold_layer_state st_f16, st_q3;
+    st_f16.init(n_kv, d, W, false); st_f16.retain = true; st_f16.retain_kivi3 = false;
+    st_q3.init(n_kv, d, W, false);  st_q3.retain = true;  st_q3.retain_kivi3 = true;
+    std::vector<float> krow((size_t) n_kv * d, 0.25f), vrow((size_t) n_kv * d, -0.5f);
+    for (uint32_t t = 0; t < T; ++t) {
+        krow[t % krow.size()] = (float) (t % 17) * 0.1f - 0.8f;
+        st_f16.append(krow.data(), vrow.data(), (double) t);
+        st_q3.append(krow.data(), vrow.data(), (double) t);
+    }
+    const double ratio = (double) st_f16.retained_bytes() / (double) st_q3.retained_bytes();
+    CHECK(ratio > 4.5);
+}
+
+static void test_ir_dim_mask_and_block_radar() {
+    // 1. Verify analytical U(1) RoPE IR dim cutoff for Qwen3 (base=1e6, d=128, B=32) & partial-RoPE Gemma4 (d=512, n_rot=256)
+    const auto ir_qwen = llama_fold_compute_ir_dims(128, 128, 1000000.0f, 1.0f, 32);
+    CHECK(ir_qwen.size() > 64 && ir_qwen.size() < 128); // low-freq pairs survive, high-freq UV planes dropped
+    const auto ir_gemma = llama_fold_compute_ir_dims(512, 256, 1000000.0f, 1.0f, 32);
+    CHECK(ir_gemma.size() > 256 && ir_gemma.size() < 512); // all 256 NoPE dims + IR rotary dims
+
+    // 2. Buried needle block recovery at rank-1 across M=2048 retained rows (64 blocks of B=32) with 3-bit KIVI storage!
+    const uint32_t n_kv = 2, n_head = 4, d = 128, W = 16, T = 2064;
+    llama_fold_layer_state st;
+    st.init(n_kv, d, W, false);
+    st.retain = true;
+    st.retain_kivi3 = true;
+
+    lcg_t rng(2028);
+    const size_t row_n = (size_t) n_kv * d;
+    std::vector<float> k(row_n), v(row_n, 0.0f);
+    // Construct a distinct needle direction on the IR channels of KV head 1, buried at block 17 (rows 544..575)
+    std::vector<float> needle_dir(d, 0.0f);
+    for (uint32_t c : ir_qwen) {
+        needle_dir[c] = (c % 2 == 0) ? 1.5f : -1.5f;
+    }
+    for (uint32_t t = 0; t < T; ++t) {
+        for (size_t i = 0; i < row_n; ++i) k[i] = 0.25f * rng.next();
+        if (t >= 544 && t < 576) {
+            for (uint32_t c = 0; c < d; ++c) k[d + c] += needle_dir[c];
+        }
+        st.append(k.data(), v.data(), (double) t);
+    }
+
+    llama_fold_ir_block_radar radar;
+    radar.sync_from_state(st, ir_qwen, 4u, 32u);
+    CHECK(radar.n_blocks() == 64);
+
+    // Memory check: radar bytes MUST be >= 40x smaller than equivalent per-token FP32 `idx.kr` (M * row_n * 4)
+    const size_t fp32_idx_bytes = st.n_retained() * row_n * sizeof(float);
+    CHECK((double) fp32_idx_bytes / (double) radar.bytes() > 40.0);
+
+    // Query with needle_dir on head 2 (maps to KV head 1)
+    std::vector<float> q((size_t) n_head * d, 0.0f);
+    for (uint32_t c = 0; c < d; ++c) q[2 * d + c] = needle_dir[c];
+    float score = 0.0f, mean = 0.0f, sd = 0.0f, second = 0.0f;
+    int64_t hit_row = -1, n_elig = 0;
+    double hit_pos = -1.0;
+    const bool ok = radar.score_query(q.data(), n_head, d, {}, 24.5, score, hit_row, hit_pos, mean, sd, second, n_elig);
+    CHECK(ok);
+    CHECK(hit_row >= 544 && hit_row < 576);
+    CHECK(score > 0.90f);
+    CHECK((score - mean) / std::max(sd, 1e-6f) > 5.0f);
+}
+
+static void test_position_rebasing_invariants() {
+    const double window_lo = 130816.0;
+    const uint32_t sink_guard = 4;
+    const uint32_t total = 48;
+    double prev = -1.0;
+    for (uint32_t i = 0; i < total; ++i) {
+        const double raw = 1000.0 + (double) i;
+        const double eff = llama_fold_rebase_pos(raw, window_lo, sink_guard, i, total);
+        CHECK(eff >= (double) sink_guard);
+        CHECK(eff < window_lo);
+        CHECK(eff > prev);
+        CHECK((window_lo - eff) <= (double) total);
+        prev = eff;
+    }
+}
+
 int main() {
     test_moments_and_bound();
     test_batch_equals_incremental();
     test_python_cross_check();
+    test_kivi3_pack_unpack_and_compression_ratio();
+    test_ir_dim_mask_and_block_radar();
+    test_position_rebasing_invariants();
 
     if (n_fail == 0) {
         printf("test-fold-state: all tests passed\n");

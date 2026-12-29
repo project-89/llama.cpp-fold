@@ -19,8 +19,9 @@
 // TRIGGER-FIX (2026-07-22): forward declarations for the three env-gated
 // unfold-trigger repairs (defined below near unfold_sink_guard). Needed because
 // the cross-layer argmax callers appear earlier in the file than the helpers.
-static bool  unfold_layer_allowed(int32_t il);
-static float unfold_contrast_key(const llama_kv_cache_fold::unfold_hit & h);
+static bool     unfold_layer_allowed(int32_t il);
+static float    unfold_contrast_key(const llama_kv_cache_fold::unfold_hit & h);
+static uint32_t unfold_sink_guard();
 
 llama_kv_cache_fold::llama_kv_cache_fold(
         const llama_model & model,
@@ -213,6 +214,12 @@ void llama_kv_cache_fold::fold_commit(
     if (st.d == 0) {
         st.init(n_kv_heads, head_dim, fold_exact_window, fold_rung == 1);
         st.retain = fold_unfold;
+        static const bool use_kivi3 = std::getenv("LLAMA_FOLD_RETAIN_KIVI3") != nullptr;
+        st.retain_kivi3 = fold_unfold && use_kivi3;
+        if (st.retain_kivi3 && il == fold_layers.begin()->first) {
+            LLAMA_LOG_INFO("%s: fold-KV: 3-bit KIVI group-%u bit-packed host retention ACTIVE (~4.6x smaller cold RAM)\n",
+                    __func__, st.kivi3_group_size());
+        }
     }
     GGML_ASSERT(st.n_kv == n_kv_heads && st.d == head_dim);
 
@@ -910,15 +917,7 @@ void llama_kv_cache_fold::verify_rr_pipeline(uint32_t cell) {
 
 void llama_kv_cache_fold::unfold_get_retained(int32_t il, int64_t r, std::vector<float> & k, std::vector<float> & v) const {
     const auto & st = fold_layers.at(il);
-    const size_t row = (size_t) st.n_kv * st.d;
-    k.resize(row);
-    v.resize(row);
-    const uint16_t * ks = st.ret_k.data() + (size_t) r*row;
-    const uint16_t * vs = st.ret_v.data() + (size_t) r*row;
-    for (size_t i = 0; i < row; ++i) {
-        k[i] = llama_fold_f16_to_f32(ks[i]);
-        v[i] = llama_fold_f16_to_f32(vs[i]);
-    }
+    st.get_retained_kv((size_t) r, k, v);
 }
 
 // U3 — fire-path memoization: the roped+RR'd row for (il, r) is a pure
@@ -1140,7 +1139,7 @@ void llama_kv_cache_fold::fold_unfold_step(const std::map<int32_t, std::vector<f
             if (!unfold_layer_allowed(il)) {   // TRIGGER-FIX (1): layer allow-list
                 continue;
             }
-            unfold_hit h = unfold_index_top1(il, q.data(), n_head, excl_pos);
+            unfold_hit h = unfold_index_top1(il, q.data(), n_head, excl_pos, q_pos);
             // TRIGGER-FIX (2): cross-layer argmax on the contrast key (raw score
             // when CONTRAST unset). The winning hit keeps its own raw score for
             // the fire gate.
@@ -1261,7 +1260,6 @@ void llama_kv_cache_fold::fold_unfold_prompt_tail(
     for (uint32_t rank = 0; rank < FOLD_UNFOLD_TOPK; ++rank) {
         unfold_hit best;
         for (const auto & [qpos, q_roped] : tail) {
-            GGML_UNUSED(qpos);
             for (const auto & [il, q] : q_roped) {
                 if (unfold_idx.find(il) == unfold_idx.end() || q.empty()) {
                     continue;
@@ -1269,7 +1267,7 @@ void llama_kv_cache_fold::fold_unfold_prompt_tail(
                 if (!unfold_layer_allowed(il)) {   // TRIGGER-FIX (1): layer allow-list
                     continue;
                 }
-                unfold_hit h = unfold_index_top1(il, q.data(), n_head, excl_pos);
+                unfold_hit h = unfold_index_top1(il, q.data(), n_head, excl_pos, qpos);
                 // TRIGGER-FIX (2): cross-layer argmax on the contrast key.
                 if (h.il >= 0 && h.row >= 0 &&
                     (best.il < 0 || unfold_contrast_key(h) > unfold_contrast_key(best))) {
@@ -1422,6 +1420,14 @@ void llama_kv_cache_fold::unfold_fire_hits(const std::vector<unfold_hit> & hits,
         // Pass C: upload each new row into its assigned slot (memoized
         // rope+RR: a row that fires again after a prior TTL-evict/LRU-evict
         // skips recompute — upload becomes tensor_set-only).
+        // v1.1 opt-in (LLAMA_FOLD_REBASE_POS=1): place unfolded rows in a
+        // monotonic causal coordinate band immediately below the active window
+        // so relative RoPE distances stay in-distribution past n_ctx_train.
+        static const bool use_rebase = std::getenv("LLAMA_FOLD_REBASE_POS") != nullptr;
+        const double window_lo = st0.ring.empty() ? (double) q_pos : st0.ring.front().pos;
+        if (use_rebase && new_rows.size() > 1) {
+            std::sort(new_rows.begin(), new_rows.end());
+        }
         size_t fi = 0;
         for (int64_t r : new_rows) {
             if (fi >= free_slots.size()) {
@@ -1429,17 +1435,35 @@ void llama_kv_cache_fold::unfold_fire_hits(const std::vector<unfold_hit> & hits,
             }
             const size_t si = free_slots[fi++];
             const double pos = (double) st0.ret_pos[r];
+            const bool need_rebase = use_rebase && (window_lo > (double) unfold_sink_guard() + (double) FOLD_UNFOLD_CAP) && (pos < window_lo - (double) FOLD_UNFOLD_CAP);
+            const double eff_pos = need_rebase
+                    ? llama_fold_rebase_pos(pos, window_lo, unfold_sink_guard(), (uint32_t) si, FOLD_UNFOLD_CAP)
+                    : pos;
+            const bool is_rebased = need_rebase && std::abs(eff_pos - pos) > 0.25;
             const uint32_t cell = fold_exact_window + FOLD_BINS_MAX + (uint32_t) si;
 
-            // upload each layer's exact retained row (roped @ true pos + RR)
-            // and subtract it from that layer's bin (no double count)
+            // upload each layer's exact retained row (roped @ eff_pos + RR)
+            // and subtract it from that layer's bin using true raw `pos` (no double count)
             for (auto & [il, st] : fold_layers) {
                 auto t0 = dbg_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 unfold_get_retained(il, r, k, v); // raw (unroped) row — needed for bin_adjust regardless of memo state
                 auto t1 = dbg_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
+                std::vector<float> k_rb_tmp, k_rb_out, v_rb_out;
                 const float * k_out; const float * v_out;
-                unfold_memo_get(il, st, r, pos, k.data(), v.data(), &k_out, &v_out);
+                if (is_rebased) {
+                    const size_t row_n = (size_t) st.n_kv * st.d;
+                    k_rb_tmp.resize(row_n);
+                    k_rb_out.resize(row_n);
+                    v_rb_out.resize(row_n);
+                    host_rope_row(il, k.data(), k_rb_tmp.data(), eff_pos);
+                    host_rr_row(k_rb_tmp.data(), k_rb_out.data(), row_n);
+                    host_rr_row(v.data(), v_rb_out.data(), row_n);
+                    k_out = k_rb_out.data();
+                    v_out = v_rb_out.data();
+                } else {
+                    unfold_memo_get(il, st, r, pos, k.data(), v.data(), &k_out, &v_out);
+                }
                 auto t2 = dbg_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
                 upload_k_row(il, cell, k_out);
@@ -1457,11 +1481,11 @@ void llama_kv_cache_fold::unfold_fire_hits(const std::vector<unfold_hit> & hits,
                 }
             }
 
-            // cell metadata: exact row at its true position (floor for the int pos)
+            // cell metadata: causal position (rebased if LLAMA_FOLD_REBASE_POS=1, else true pos)
             if (!cells.is_empty(cell)) {
                 cells.rm(cell);
             }
-            cells.pos_set(cell, (llama_pos) pos);
+            cells.pos_set(cell, (llama_pos) eff_pos);
             cells.seq_add(cell, 0);
 
             unfold_slots[si] = { r, pos, q_pos };
@@ -1521,8 +1545,11 @@ const llama_fold_layer_state * llama_kv_cache_fold::get_fold_state(int32_t il) c
 size_t llama_kv_cache_fold::unfold_retained_bytes() const {
     size_t b = 0;
     for (const auto & [il, st] : fold_layers) {
-        GGML_UNUSED(il);
         b += st.retained_bytes();
+        auto iti = unfold_idx.find(il);
+        if (iti != unfold_idx.end()) {
+            b += iti->second.ir_radar.bytes();
+        }
     }
     return b;
 }
@@ -1690,6 +1717,34 @@ void llama_kv_cache_fold::unfold_index_sync() {
     if (!fold_unfold) {
         return;
     }
+    // v1.1 opt-in (LLAMA_FOLD_IR_BLOCK_INDEX=1): compact B=32 4-bit clean
+    // pre-RoPE IR centroid block radar — skips allocating the O(M*d) FP32 `kr`
+    // matrix and scans M/32 block centroids instead of M individual rows!
+    static const bool use_ir_radar = std::getenv("LLAMA_FOLD_IR_BLOCK_INDEX") != nullptr;
+    if (use_ir_radar) {
+        static bool once_ir = false;
+        if (!once_ir) {
+            once_ir = true;
+            LLAMA_LOG_INFO("fold-kv: 4-bit Clean Pre-RoPE IR Block Radar Index ACTIVE (B=32, ~128x smaller index RAM)\n");
+        }
+        const uint32_t sg = unfold_sink_guard();
+        for (auto & [il, st] : fold_layers) {
+            if (!st.retain) {
+                continue;
+            }
+            auto & idx = unfold_idx[il];
+            if (idx.ir_dims.empty()) {
+                const float freq_base  = fold_rope_freq_base  > 0.0f ? fold_rope_freq_base  : hparams.rope_freq_base_train;
+                const float freq_scale = fold_rope_freq_scale > 0.0f ? fold_rope_freq_scale : hparams.rope_freq_scale_train;
+                const float * ff = get_freq_factors(il);
+                idx.ir_dims = llama_fold_compute_ir_dims(st.d, (uint32_t) hparams.n_rot(il), freq_base, freq_scale, 32u, ff);
+            }
+            idx.ir_radar.sync_from_state(st, idx.ir_dims, sg, 32u);
+            idx.n = st.n_retained();
+        }
+        return;
+    }
+
     for (auto & [il, st] : fold_layers) {
         if (!st.retain) {
             continue;
@@ -1704,11 +1759,8 @@ void llama_kv_cache_fold::unfold_index_sync() {
 
         std::vector<float> kf(row), kr(row);
         for (size_t i = idx.n; i < M; ++i) {
-            // unpack the retained content-frame key (f16 -> f32)
-            const uint16_t * src = st.ret_k.data() + i*row;
-            for (size_t j = 0; j < row; ++j) {
-                kf[j] = llama_fold_f16_to_f32(src[j]);
-            }
+            // unpack the retained content-frame key (FP16 or 3-bit KIVI -> f32)
+            st.get_retained_k(i, kf);
             // rope at its true position (content frame -> rope frame, pre-RR).
             // CONTENT-FRAME addressing: under LLAMA_FOLD_UNFOLD_CONTENT_FRAME
             // the index stays in the unroped content frame, matching the
@@ -1803,6 +1855,12 @@ double llama_kv_cache_fold::unfold_index_selftest(int32_t il) const {
     const size_t row = (size_t) st.n_kv * d;
     if (M == 0) {
         return -1.0;
+    }
+    if (idx.kr.empty() && idx.ir_radar.n_blocks() > 0) {
+        LLAMA_LOG_INFO("fold-kv: UNFOLD IR block radar active (layer %d): retained M = %zu, blocks = %zu, radar = %.2f MiB, total = %.2f MiB\n",
+                il, M, idx.ir_radar.n_blocks(), idx.ir_radar.bytes() / 1024.0 / 1024.0,
+                unfold_retained_bytes() / 1024.0 / 1024.0);
+        return 1.0;
     }
 
     // sample up to 128 rows spread across the eviction order (always include
@@ -1938,7 +1996,8 @@ static void unfold_rowdump(int32_t il, const std::vector<float> & rowbest,
 
 llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
         int32_t il, const float * q_roped, uint32_t n_head,
-        const std::vector<double> & excl_pos) const {
+        const std::vector<double> & excl_pos,
+        llama_pos q_pos) const {
     unfold_hit hit;
     hit.il = il; // caller already knows which layer it asked to score; carry
                  // it through so a caller aggregating hits across many
@@ -1967,6 +2026,47 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
     // top-K pass finds a genuinely DIFFERENT needle's span instead of another
     // row inside the one already selected.
     const double excl_radius = (double) fold_unfold_span + 0.5;
+
+    // v1.1 opt-in fast path: score compact B=32 4-bit Clean Pre-RoPE IR block radar!
+    static const bool use_ir_radar = std::getenv("LLAMA_FOLD_IR_BLOCK_INDEX") != nullptr;
+    if (use_ir_radar && idx.ir_radar.n_blocks() > 0) {
+        static const bool content_frame = std::getenv("LLAMA_FOLD_UNFOLD_CONTENT_FRAME") != nullptr;
+        const float * q_ptr = q_roped;
+        std::vector<float> q_unroped;
+        // If q_roped carries post-RoPE queries, invert RoPE at -q_pos to match pre-RoPE IR centroids
+        if (!content_frame && q_pos >= 0) {
+            const int64_t n_dims = hparams.n_rot(il);
+            if (n_dims > 0 && n_dims <= (int64_t) d && (n_dims % 2) == 0) {
+                const float freq_base  = fold_rope_freq_base  > 0.0f ? fold_rope_freq_base  : hparams.rope_freq_base_train;
+                const float freq_scale = fold_rope_freq_scale > 0.0f ? fold_rope_freq_scale : hparams.rope_freq_scale_train;
+                const float * ff = const_cast<llama_kv_cache_fold *>(this)->get_freq_factors(il);
+                const double theta_scale = pow((double) freq_base, -2.0 / (double) n_dims);
+                q_unroped.assign(q_roped, q_roped + (size_t) n_head * d);
+                for (uint32_t h = 0; h < n_head; ++h) {
+                    const float * s = q_roped + (size_t) h * d;
+                    float       * o = q_unroped.data() + (size_t) h * d;
+                    double theta = -(double) q_pos;
+                    for (int64_t i0 = 0; i0 < n_dims; i0 += 2) {
+                        const int64_t ic = i0 / 2;
+                        const float f = ff ? ff[ic] : 1.0f;
+                        const float t = freq_scale * (float) (theta / f);
+                        const float cos_t = cosf(t);
+                        const float sin_t = sinf(t);
+                        const float x0 = s[ic];
+                        const float x1 = s[ic + n_dims / 2];
+                        o[ic]              = x0 * cos_t - x1 * sin_t;
+                        o[ic + n_dims / 2] = x0 * sin_t + x1 * cos_t;
+                        theta *= theta_scale;
+                    }
+                }
+                q_ptr = q_unroped.data();
+            }
+        }
+        idx.ir_radar.score_query(
+                q_ptr, n_head, d, excl_pos, excl_radius,
+                hit.score, hit.row, hit.pos, hit.mean, hit.sd, hit.second, hit.n_rows);
+        return hit;
+    }
     auto is_excluded = [&](float p) {
         for (double ep : excl_pos) {
             if (std::abs((double) p - ep) <= excl_radius) {

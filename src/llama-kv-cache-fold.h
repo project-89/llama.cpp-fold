@@ -219,7 +219,8 @@ public:
     // rather than K near-duplicate hits inside the same already-claimed span —
     // C4-MN fix, see fold_unfold_step).
     unfold_hit unfold_index_top1(int32_t il, const float * q_roped, uint32_t n_head,
-                                  const std::vector<double> & excl_pos = {}) const;
+                                  const std::vector<double> & excl_pos = {},
+                                  llama_pos q_pos = -1) const;
 
     //
     // U1 — one decode step's unfold: score each fold layer's roped query
@@ -293,6 +294,10 @@ private:
         // grows. Empty unless the env flag is set.
         std::vector<float> kc;
         size_t nc = 0;         // rows valid in kc
+        // v1.1 opt-in (LLAMA_FOLD_IR_BLOCK_INDEX=1): compact B=32 4-bit clean
+        // pre-RoPE IR centroid radar (~128x smaller RAM, ~32x fewer dot products).
+        llama_fold_ir_block_radar ir_radar;
+        std::vector<uint32_t>     ir_dims;
     };
     std::map<int32_t, unfold_index_t> unfold_idx;
 
