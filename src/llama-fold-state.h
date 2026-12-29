@@ -196,6 +196,41 @@ static inline double llama_fold_rebase_pos(
     return std::min(eff, hi);
 }
 
+// Global multi-fire active-set re-basing planner: given ALL currently active
+// unfolded slots (slot_idx, raw_pos), sorts by ascending raw_pos and assigns
+// globally collision-free, order-preserving virtual positions strictly inside
+// [sink_guard, window_lo). Returns parallel vector of (slot_idx, target_eff_pos).
+static inline std::vector<std::pair<size_t, double>> llama_fold_plan_active_rebase(
+        const std::vector<std::pair<size_t, double>> & active_slots,
+        double                                         window_lo,
+        uint32_t                                       sink_guard,
+        uint32_t                                       unfold_cap) {
+    std::vector<std::pair<size_t, double>> ordered = active_slots;
+    std::stable_sort(ordered.begin(), ordered.end(),
+            [](const auto & a, const auto & b) { return a.second < b.second; });
+    const uint32_t n_act = (uint32_t) ordered.size();
+    bool any_distant = false;
+    const double dist_thresh = window_lo - (double) unfold_cap;
+    if (window_lo > (double) sink_guard + (double) unfold_cap) {
+        for (const auto & p : ordered) {
+            if (p.second < dist_thresh) {
+                any_distant = true;
+                break;
+            }
+        }
+    }
+    std::vector<std::pair<size_t, double>> plan;
+    plan.reserve(ordered.size());
+    for (uint32_t rank = 0; rank < n_act; ++rank) {
+        const double raw_p = ordered[rank].second;
+        const double eff_p = any_distant
+                ? llama_fold_rebase_pos(raw_p, window_lo, sink_guard, rank, n_act)
+                : raw_p;
+        plan.push_back({ordered[rank].first, eff_p});
+    }
+    return plan;
+}
+
 // one summary bin: monoid moments over a contiguous span of folded tokens
 struct llama_fold_bin {
     int32_t level = 0;

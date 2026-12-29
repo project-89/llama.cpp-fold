@@ -383,16 +383,33 @@ static void test_ir_dim_mask_and_block_radar() {
 static void test_position_rebasing_invariants() {
     const double window_lo = 130816.0;
     const uint32_t sink_guard = 4;
-    const uint32_t total = 48;
-    double prev = -1.0;
-    for (uint32_t i = 0; i < total; ++i) {
-        const double raw = 1000.0 + (double) i;
-        const double eff = llama_fold_rebase_pos(raw, window_lo, sink_guard, i, total);
-        CHECK(eff >= (double) sink_guard);
-        CHECK(eff < window_lo);
-        CHECK(eff > prev);
-        CHECK((window_lo - eff) <= (double) total);
-        prev = eff;
+    const uint32_t cap = 192;
+
+    // 1. Single-fire contiguous span
+    std::vector<std::pair<size_t, double>> active;
+    for (uint32_t i = 0; i < 33; ++i) active.push_back({i, 1000.0 + (double) i});
+    auto plan1 = llama_fold_plan_active_rebase(active, window_lo, sink_guard, cap);
+    CHECK(plan1.size() == 33);
+    for (size_t i = 1; i < plan1.size(); ++i) {
+        CHECK(plan1[i].second == plan1[i - 1].second + 1.0);
+        CHECK(plan1[i].second >= (double) sink_guard && plan1[i].second < window_lo);
+    }
+
+    // 2. Multi-fire second needle arriving later (even in out-of-order slot ids!) + 5-row match drift:
+    // MUST produce ZERO position collisions and ZERO order inversions across ALL active slots!
+    for (uint32_t i = 0; i < 33; ++i) active.push_back({100 + i, 50000.0 + (double) i});
+    for (uint32_t i = 0; i < 5; ++i)  active.push_back({60 + i,  1033.0 + (double) i}); // drifted extension of needle 1
+    auto plan2 = llama_fold_plan_active_rebase(active, window_lo + 1.0, sink_guard, cap);
+    CHECK(plan2.size() == 71);
+    for (size_t i = 0; i < plan2.size(); ++i) {
+        CHECK(plan2[i].second >= (double) sink_guard && plan2[i].second < window_lo + 1.0);
+        if (i > 0) {
+            CHECK(plan2[i].second > plan2[i - 1].second); // strictly increasing -> 0 collisions, 0 inversions!
+        }
+    }
+    // Verify needle 1 + its 5 drifted rows are ALL contiguous (+1 spacing) with zero gap!
+    for (size_t i = 1; i < 38; ++i) {
+        CHECK(plan2[i].second == plan2[i - 1].second + 1.0);
     }
 }
 

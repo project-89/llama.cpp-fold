@@ -23,6 +23,23 @@ static bool     unfold_layer_allowed(int32_t il);
 static float    unfold_contrast_key(const llama_kv_cache_fold::unfold_hit & h);
 static uint32_t unfold_sink_guard();
 
+static bool llama_fold_env_enabled(const char * name) {
+    const char * v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') {
+        return false;
+    }
+    if (v[0] == '0' && v[1] == '\0') {
+        return false;
+    }
+    if ((v[0] == 'f' || v[0] == 'F') && (v[1] == 'a' || v[1] == 'A')) {
+        return false;
+    }
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) {
+        return false;
+    }
+    return true;
+}
+
 llama_kv_cache_fold::llama_kv_cache_fold(
         const llama_model & model,
                 ggml_type   type_k,
@@ -214,7 +231,7 @@ void llama_kv_cache_fold::fold_commit(
     if (st.d == 0) {
         st.init(n_kv_heads, head_dim, fold_exact_window, fold_rung == 1);
         st.retain = fold_unfold;
-        static const bool use_kivi3 = std::getenv("LLAMA_FOLD_RETAIN_KIVI3") != nullptr;
+        static const bool use_kivi3 = llama_fold_env_enabled("LLAMA_FOLD_RETAIN_KIVI3");
         st.retain_kivi3 = fold_unfold && use_kivi3;
         if (st.retain_kivi3 && il == fold_layers.begin()->first) {
             LLAMA_LOG_INFO("%s: fold-KV: 3-bit KIVI group-%u bit-packed host retention ACTIVE (~4.6x smaller cold RAM)\n",
@@ -437,7 +454,9 @@ void llama_kv_cache_fold::fold_pre_ubatch(const llama_ubatch & ubatch) {
             continue;
         }
 
-        const llama_pos pos_b = (llama_pos) (st0.bins[b].sum_pos / st0.bins[b].mass); // floor(rep_pos)
+        const llama_pos pos_b = st0.bins[b].mass > 0
+                ? (llama_pos) (st0.bins[b].sum_pos / st0.bins[b].mass)
+                : (llama_pos) st0.bins[b].pos_lo; // safe fallback when bin temporarily emptied by unfold
 
         if (!cells.is_empty(cell)) {
             if (cells.pos_get(cell) == pos_b) {
@@ -560,9 +579,12 @@ void llama_kv_cache_fold::fold_compact() {
     bin_log_mass.resize(n_bins);
     for (size_t b = 0; b < n_bins; ++b) {
         const uint32_t cell = W + (uint32_t) b;
-        cells.pos_set(cell, (llama_pos) (st0.bins[b].sum_pos / st0.bins[b].mass)); // floor(rep_pos)
+        const llama_pos pos_b = st0.bins[b].mass > 0
+                ? (llama_pos) (st0.bins[b].sum_pos / st0.bins[b].mass)
+                : (llama_pos) st0.bins[b].pos_lo;
+        cells.pos_set(cell, pos_b); // floor(rep_pos)
         cells.seq_add(cell, 0);
-        bin_log_mass[b] = logf((float) st0.bins[b].mass);
+        bin_log_mass[b] = st0.bins[b].mass > 0 ? logf((float) st0.bins[b].mass) : -INFINITY;
     }
     apply_bin_suppression();
 
@@ -989,10 +1011,12 @@ void llama_kv_cache_fold::unfold_memo_get(int32_t il, llama_fold_layer_state & s
 
 void llama_kv_cache_fold::unfold_bin_adjust(llama_fold_layer_state & st, const float * k, const float * v,
                                             double pos, double sign) {
-    // locate the bin whose position span contains pos (Python _bin_containing)
+    // locate the bin whose position span contains pos (Python _bin_containing).
+    // When refolding (sign > 0), also match bins temporarily emptied to mass == 0!
     size_t bidx = SIZE_MAX;
     for (size_t b = 0; b < st.bins.size(); ++b) {
-        if (st.bins[b].mass > 0 && st.bins[b].pos_lo - 0.25 <= pos && pos <= st.bins[b].pos_hi + 0.25) {
+        if ((st.bins[b].mass > 0 || sign > 0.0) &&
+            st.bins[b].pos_lo - 0.25 <= pos && pos <= st.bins[b].pos_hi + 0.25) {
             bidx = b;
             break;
         }
@@ -1100,6 +1124,7 @@ void llama_kv_cache_fold::unfold_refold_slots(const std::vector<size_t> & slot_i
             cells.rm(cell);
         }
         slot.ret_row = -1;
+        slot.eff_pos = -1.0;
     }
     unfold_flush_bins();
 }
@@ -1369,7 +1394,7 @@ void llama_kv_cache_fold::unfold_fire_hits(const std::vector<unfold_hit> & hits,
                 break;
             }
         }
-        if (!present) {
+        if (!present && std::find(new_rows.begin(), new_rows.end(), r) == new_rows.end()) {
             new_rows.push_back(r);
         }
     }
@@ -1417,83 +1442,101 @@ void llama_kv_cache_fold::unfold_fire_hits(const std::vector<unfold_hit> & hits,
             }
         }
 
-        // Pass C: upload each new row into its assigned slot (memoized
-        // rope+RR: a row that fires again after a prior TTL-evict/LRU-evict
-        // skips recompute — upload becomes tensor_set-only).
-        // v1.1 opt-in (LLAMA_FOLD_REBASE_POS=1): place unfolded rows in a
-        // monotonic causal coordinate band immediately below the active window
-        // so relative RoPE distances stay in-distribution past n_ctx_train.
-        static const bool use_rebase = std::getenv("LLAMA_FOLD_REBASE_POS") != nullptr;
+        // Pass C: upload each new row into its assigned slot.
+        // v1.1 opt-in (LLAMA_FOLD_REBASE_POS=1): place ALL active unfolded slots
+        // in a single globally sorted, collision-free causal band [sink_guard, window_lo)
+        // immediately below the active sliding window so relative RoPE distances stay
+        // in-distribution across multi-fire retrieval past n_ctx_train.
+        static const bool use_rebase = llama_fold_env_enabled("LLAMA_FOLD_REBASE_POS");
         const double window_lo = st0.ring.empty() ? (double) q_pos : st0.ring.front().pos;
         if (use_rebase && new_rows.size() > 1) {
             std::sort(new_rows.begin(), new_rows.end());
         }
-        const uint32_t total_new = (uint32_t) std::min(new_rows.size(), free_slots.size());
         size_t fi = 0;
         for (int64_t r : new_rows) {
             if (fi >= free_slots.size()) {
                 break; // cap exhausted this fire (cap=64 > max span width, should not happen)
             }
-            const uint32_t rank_i = (uint32_t) fi;
             const size_t si = free_slots[fi++];
             const double pos = (double) st0.ret_pos[r];
-            // Rebase contiguously by ascending row rank (NEVER by out-of-order slot id `si`!)
-            // so adjacent tokens within a retrieved span keep exact +1 relative RoPE distance.
-            const bool need_rebase = use_rebase && (window_lo > (double) unfold_sink_guard() + (double) FOLD_UNFOLD_CAP) && (pos < window_lo - (double) FOLD_UNFOLD_CAP);
-            const double eff_pos = need_rebase
-                    ? llama_fold_rebase_pos(pos, window_lo, unfold_sink_guard(), rank_i, total_new)
-                    : pos;
-            const bool is_rebased = need_rebase && std::abs(eff_pos - pos) > 0.25;
             const uint32_t cell = fold_exact_window + FOLD_BINS_MAX + (uint32_t) si;
 
-            // upload each layer's exact retained row (roped @ eff_pos + RR)
-            // and subtract it from that layer's bin using true raw `pos` (no double count)
+            // When rebasing is off, upload roped K + RR'd V immediately using memoized true pos.
+            // When rebasing is on, upload V + subtract from bin now, and upload globally sorted
+            // rebased K + cell pos for ALL affected active slots right after this loop.
             for (auto & [il, st] : fold_layers) {
                 auto t0 = dbg_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 unfold_get_retained(il, r, k, v); // raw (unroped) row — needed for bin_adjust regardless of memo state
                 auto t1 = dbg_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-                std::vector<float> k_rb_tmp, k_rb_out, v_rb_out;
-                const float * k_out; const float * v_out;
-                if (is_rebased) {
+                if (use_rebase) {
                     const size_t row_n = (size_t) st.n_kv * st.d;
-                    k_rb_tmp.resize(row_n);
-                    k_rb_out.resize(row_n);
-                    v_rb_out.resize(row_n);
-                    host_rope_row(il, k.data(), k_rb_tmp.data(), eff_pos);
-                    host_rr_row(k_rb_tmp.data(), k_rb_out.data(), row_n);
-                    host_rr_row(v.data(), v_rb_out.data(), row_n);
-                    k_out = k_rb_out.data();
-                    v_out = v_rb_out.data();
+                    std::vector<float> v_rr(row_n);
+                    host_rr_row(v.data(), v_rr.data(), row_n);
+                    upload_v_row(il, cell, v_rr.data());
                 } else {
+                    const float * k_out; const float * v_out;
                     unfold_memo_get(il, st, r, pos, k.data(), v.data(), &k_out, &v_out);
+                    upload_k_row(il, cell, k_out);
+                    upload_v_row(il, cell, v_out);
                 }
-                auto t2 = dbg_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-
-                upload_k_row(il, cell, k_out);
-                upload_v_row(il, cell, v_out);
                 auto t3 = dbg_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
                 unfold_bin_adjust(st, k.data(), v.data(), pos, -1.0);
                 auto t4 = dbg_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (dbg_timing) {
                     unfold_fire_getret_ms_total += std::chrono::duration<double, std::milli>(t1 - t0).count();
-                    unfold_fire_rr_ms_total     += std::chrono::duration<double, std::milli>(t2 - t1).count(); // memo lookup+fill (rope+RR on miss)
-                    unfold_fire_upload_ms_total += std::chrono::duration<double, std::milli>(t3 - t2).count();
+                    unfold_fire_upload_ms_total += std::chrono::duration<double, std::milli>(t3 - t1).count();
                     unfold_fire_binadj_ms_total += std::chrono::duration<double, std::milli>(t4 - t3).count();
                     unfold_fire_rows_total++;
                 }
             }
 
-            // cell metadata: causal position (rebased if LLAMA_FOLD_REBASE_POS=1, else true pos)
-            if (!cells.is_empty(cell)) {
-                cells.rm(cell);
+            if (!use_rebase) {
+                if (!cells.is_empty(cell)) {
+                    cells.rm(cell);
+                }
+                cells.pos_set(cell, (llama_pos) pos);
+                cells.seq_add(cell, 0);
             }
-            cells.pos_set(cell, (llama_pos) eff_pos);
-            cells.seq_add(cell, 0);
 
-            unfold_slots[si] = { r, pos, q_pos };
+            unfold_slots[si] = { r, pos, q_pos, use_rebase ? -1.0 : pos };
             n_new++;
+        }
+
+        if (use_rebase) {
+            std::vector<std::pair<size_t, double>> active_pairs;
+            active_pairs.reserve(unfold_slots.size());
+            for (size_t s = 0; s < unfold_slots.size(); ++s) {
+                if (unfold_slots[s].ret_row >= 0) {
+                    active_pairs.push_back({s, unfold_slots[s].pos});
+                }
+            }
+            const auto plan = llama_fold_plan_active_rebase(
+                    active_pairs, window_lo, unfold_sink_guard(), FOLD_UNFOLD_CAP);
+            std::vector<float> k_raw, k_roped, k_rr;
+            for (const auto & [si, target_eff] : plan) {
+                auto & slot = unfold_slots[si];
+                if (slot.eff_pos >= 0.0 && std::abs(slot.eff_pos - target_eff) <= 0.25) {
+                    continue; // already uploaded at this exact position
+                }
+                const uint32_t cell = fold_exact_window + FOLD_BINS_MAX + (uint32_t) si;
+                for (auto & [il, st] : fold_layers) {
+                    const size_t row_n = (size_t) st.n_kv * st.d;
+                    st.get_retained_k((size_t) slot.ret_row, k_raw);
+                    k_roped.resize(row_n);
+                    k_rr.resize(row_n);
+                    host_rope_row(il, k_raw.data(), k_roped.data(), target_eff);
+                    host_rr_row(k_roped.data(), k_rr.data(), row_n);
+                    upload_k_row(il, cell, k_rr.data());
+                }
+                if (!cells.is_empty(cell)) {
+                    cells.rm(cell);
+                }
+                cells.pos_set(cell, (llama_pos) target_eff);
+                cells.seq_add(cell, 0);
+                slot.eff_pos = target_eff;
+            }
         }
     }
 
@@ -1724,7 +1767,7 @@ void llama_kv_cache_fold::unfold_index_sync() {
     // v1.1 opt-in (LLAMA_FOLD_IR_BLOCK_INDEX=1): compact B=32 4-bit clean
     // pre-RoPE IR centroid block radar — skips allocating the O(M*d) FP32 `kr`
     // matrix and scans M/32 block centroids instead of M individual rows!
-    static const bool use_ir_radar = std::getenv("LLAMA_FOLD_IR_BLOCK_INDEX") != nullptr;
+    static const bool use_ir_radar = llama_fold_env_enabled("LLAMA_FOLD_IR_BLOCK_INDEX");
     if (use_ir_radar) {
         static bool once_ir = false;
         if (!once_ir) {
@@ -2032,7 +2075,7 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
     const double excl_radius = (double) fold_unfold_span + 0.5;
 
     // v1.1 opt-in fast path: score compact B=32 4-bit Clean Pre-RoPE IR block radar!
-    static const bool use_ir_radar = std::getenv("LLAMA_FOLD_IR_BLOCK_INDEX") != nullptr;
+    static const bool use_ir_radar = llama_fold_env_enabled("LLAMA_FOLD_IR_BLOCK_INDEX");
     if (use_ir_radar && idx.ir_radar.n_blocks() > 0) {
         static const bool content_frame = std::getenv("LLAMA_FOLD_UNFOLD_CONTENT_FRAME") != nullptr;
         const float * q_ptr = q_roped;

@@ -304,9 +304,10 @@ private:
     // active unfolded rows (cache-global: broadcast keeps them position-aligned
     // across fold layers). slot u occupies cell W + FOLD_BINS_MAX + u.
     struct unfold_slot {
-        int64_t   ret_row = -1;   // retained-store row index
-        double    pos     = 0.0;  // true position
-        llama_pos last_used = 0;  // q_pos when last (re)matched
+        int64_t   ret_row   = -1;   // retained-store row index
+        double    pos       = 0.0;  // true raw position (used for exact monoid bin refold)
+        llama_pos last_used = 0;    // q_pos when last (re)matched
+        double    eff_pos   = -1.0; // currently uploaded RoPE/cell position (== pos unless rebased)
     };
     std::vector<unfold_slot> unfold_slots;
 
