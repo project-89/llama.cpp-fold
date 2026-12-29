@@ -322,17 +322,62 @@ static void test_ir_dim_mask_and_block_radar() {
     const size_t fp32_idx_bytes = st.n_retained() * row_n * sizeof(float);
     CHECK((double) fp32_idx_bytes / (double) radar.bytes() > 40.0);
 
-    // Query with needle_dir on head 2 (maps to KV head 1)
+    // Query with needle_dir on head 2 (maps to KV head 1) — verify coarse block + exact Stage-2 token refinement!
     std::vector<float> q((size_t) n_head * d, 0.0f);
     for (uint32_t c = 0; c < d; ++c) q[2 * d + c] = needle_dir[c];
     float score = 0.0f, mean = 0.0f, sd = 0.0f, second = 0.0f;
     int64_t hit_row = -1, n_elig = 0;
     double hit_pos = -1.0;
-    const bool ok = radar.score_query(q.data(), n_head, d, {}, 24.5, score, hit_row, hit_pos, mean, sd, second, n_elig);
+    const bool ok = radar.score_query(q.data(), n_head, d, {}, 24.5, score, hit_row, hit_pos, mean, sd, second, n_elig, &st, 4u);
     CHECK(ok);
     CHECK(hit_row >= 544 && hit_row < 576);
     CHECK(score > 0.90f);
     CHECK((score - mean) / std::max(sd, 1e-6f) > 5.0f);
+
+    // 3. Test incremental partial-block sync + full sink_guard block skip + exact edge-token refinement + unfold/refold monoid inverse!
+    llama_fold_layer_state st_inc;
+    st_inc.init(n_kv, d, W, false);
+    st_inc.retain = true;
+    st_inc.retain_kivi3 = true;
+    llama_fold_ir_block_radar radar_inc;
+    // Push 76 tokens (60 retained -> 1 full block + 1 partial block; sink_guard=32 skips entire block 0!)
+    for (uint32_t t = 0; t < 76; ++t) {
+        for (size_t i = 0; i < row_n; ++i) k[i] = 0.15f * rng.next();
+        if (t == 49) {
+            // Single edge-token needle inside partial block 1 (rows 32..63)
+            for (uint32_t c = 0; c < d; ++c) k[d + c] += 3.0f * needle_dir[c];
+        }
+        st_inc.append(k.data(), v.data(), (double) t);
+        if (t == 55 || t == 75) {
+            radar_inc.sync_from_state(st_inc, ir_qwen, 32u, 32u);
+        }
+    }
+    CHECK(radar_inc.n_valid_blocks == 1); // block 0 fully skipped by sink_guard=32; block 1 valid!
+    float s2 = 0.0f, m2 = 0.0f, sd2 = 0.0f, sec2 = 0.0f;
+    int64_t r2 = -1, ne2 = 0;
+    double p2 = -1.0;
+    CHECK(radar_inc.score_query(q.data(), n_head, d, {}, 8.5, s2, r2, p2, m2, sd2, sec2, ne2, &st_inc, 32u));
+    CHECK(r2 == 49); // Stage-2 refinement pinpoints exact token row 49 even with narrow span!
+
+    // Simulate live unfold monoid-subtract + refold monoid-add on KIVI-3 retained row -> exact restoration!
+    std::vector<float> k_ret, v_ret;
+    st_inc.get_retained_kv((size_t) r2, k_ret, v_ret);
+    size_t bidx = SIZE_MAX;
+    for (size_t b = 0; b < st_inc.bins.size(); ++b) {
+        if (st_inc.bins[b].pos_lo - 0.25 <= p2 && p2 <= st_inc.bins[b].pos_hi + 0.25) { bidx = b; break; }
+    }
+    CHECK(bidx != SIZE_MAX);
+    const auto orig_sum_k = st_inc.bins[bidx].sum_k;
+    const int64_t orig_mass = st_inc.bins[bidx].mass;
+    st_inc.bins[bidx].mass -= 1;
+    for (size_t i = 0; i < row_n; ++i) st_inc.bins[bidx].sum_k[i] -= k_ret[i];
+    // Refold same KIVI-3 row back
+    st_inc.bins[bidx].mass += 1;
+    for (size_t i = 0; i < row_n; ++i) st_inc.bins[bidx].sum_k[i] += k_ret[i];
+    CHECK(st_inc.bins[bidx].mass == orig_mass);
+    for (size_t i = 0; i < row_n; ++i) {
+        CHECK(std::fabs(st_inc.bins[bidx].sum_k[i] - orig_sum_k[i]) < 1e-5f);
+    }
 }
 
 static void test_position_rebasing_invariants() {

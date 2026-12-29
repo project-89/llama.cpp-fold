@@ -628,21 +628,24 @@ struct llama_fold_ir_block_radar {
         repacked_centered_q4();
     }
 
-    // Score a query [n_head * d] against compact 4-bit IR block centroids.
+    // Score a query [n_head * d] against compact 4-bit IR block centroids, with
+    // optional O(B) exact within-block token refinement when `st_refine != nullptr`.
     // Returns true if a valid eligible block hit was found.
     bool score_query(
-            const float               * q_all,
-            uint32_t                    n_head,
-            uint32_t                    d,
-            const std::vector<double> & excl_pos,
-            double                      excl_radius,
-            float                     & out_score,
-            int64_t                   & out_row,
-            double                    & out_pos,
-            float                     & out_mean,
-            float                     & out_sd,
-            float                     & out_second,
-            int64_t                   & out_n_elig) const {
+            const float                  * q_all,
+            uint32_t                       n_head,
+            uint32_t                       d,
+            const std::vector<double>    & excl_pos,
+            double                         excl_radius,
+            float                        & out_score,
+            int64_t                      & out_row,
+            double                       & out_pos,
+            float                        & out_mean,
+            float                        & out_sd,
+            float                        & out_second,
+            int64_t                      & out_n_elig,
+            const llama_fold_layer_state * st_refine = nullptr,
+            uint32_t                       sink_guard = 4) const {
         out_score  = -1.0f;
         out_row    = -1;
         out_pos    = -1.0;
@@ -657,6 +660,7 @@ struct llama_fold_ir_block_radar {
         }
         const uint32_t n_groups = n_head / n_kv;
         const size_t pb = packed_head_bytes();
+        const double blk_excl_r = std::max(excl_radius, 0.5 * (double) block_size + 0.5);
 
         // Extract and L2-normalize query IR subspace per head
         std::vector<float> q_ir((size_t) n_head * d_ir);
@@ -675,7 +679,7 @@ struct llama_fold_ir_block_radar {
 
         auto is_excl = [&](float p) {
             for (double ep : excl_pos) {
-                if (std::abs((double) p - ep) <= excl_radius) return true;
+                if (std::abs((double) p - ep) <= blk_excl_r) return true;
             }
             return false;
         };
@@ -718,6 +722,8 @@ struct llama_fold_ir_block_radar {
             return false;
         }
 
+        // Compute block-level distribution BEFORE fine token pinpointing
+        const double win_blk_pos = out_pos;
         double sum = 0.0, sum2 = 0.0;
         int64_t n = 0;
         float second = -1.0f;
@@ -726,7 +732,7 @@ struct llama_fold_ir_block_radar {
             sum  += blk_best[b];
             sum2 += (double) blk_best[b] * blk_best[b];
             n++;
-            if (std::abs((double) block_center_pos[b] - out_pos) <= excl_radius) continue;
+            if (std::abs((double) block_center_pos[b] - win_blk_pos) <= blk_excl_r) continue;
             if (blk_best[b] > second) second = blk_best[b];
         }
         out_n_elig = n;
@@ -735,6 +741,43 @@ struct llama_fold_ir_block_radar {
             const double m = sum / (double) n;
             out_mean = (float) m;
             out_sd   = (float) std::sqrt(std::max(0.0, sum2 / (double) n - m * m));
+        }
+
+        // Stage 2: O(block_size) exact within-block token refinement so even
+        // narrow unfold spans (span < block_size/2) center directly on the match!
+        if (st_refine != nullptr && st_refine->n_retained() > 0) {
+            const size_t r0 = best_b * block_size;
+            const size_t r1 = std::min(st_refine->n_retained(), r0 + block_size);
+            const double inv_nb = 1.0 / (double) std::max<size_t>(1, n_valid_blocks);
+            std::vector<float> kf;
+            float best_tok_s = -2.0f;
+            int64_t best_tok_r = out_row;
+            double best_tok_p = out_pos;
+            for (size_t r = r0; r < r1; ++r) {
+                if (st_refine->ret_pos[r] < (float) sink_guard) continue;
+                st_refine->get_retained_k(r, kf);
+                for (uint32_t h = 0; h < n_head; ++h) {
+                    const uint32_t g = h / n_groups;
+                    const float  * kh  = kf.data() + (size_t) g * d;
+                    const double * bsm = bath_sum.data() + (size_t) g * d_ir;
+                    const float  * qh  = q_ir.data() + (size_t) h * d_ir;
+                    double dot = 0.0, nrm2 = 0.0;
+                    for (uint32_t c = 0; c < d_ir; ++c) {
+                        const float mu = (n_valid_blocks > 1) ? (float) (bsm[c] * inv_nb) : 0.0f;
+                        const float v  = kh[ir_dims[c]] - mu;
+                        dot  += (double) v * qh[c];
+                        nrm2 += (double) v * v;
+                    }
+                    const float cs = (nrm2 > 1e-18) ? (float) (dot / std::sqrt(nrm2)) : -2.0f;
+                    if (cs > best_tok_s) {
+                        best_tok_s = cs;
+                        best_tok_r = (int64_t) r;
+                        best_tok_p = (double) st_refine->ret_pos[r];
+                    }
+                }
+            }
+            out_row = best_tok_r;
+            out_pos = best_tok_p;
         }
         return true;
     }

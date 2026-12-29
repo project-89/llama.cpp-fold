@@ -1428,16 +1428,20 @@ void llama_kv_cache_fold::unfold_fire_hits(const std::vector<unfold_hit> & hits,
         if (use_rebase && new_rows.size() > 1) {
             std::sort(new_rows.begin(), new_rows.end());
         }
+        const uint32_t total_new = (uint32_t) std::min(new_rows.size(), free_slots.size());
         size_t fi = 0;
         for (int64_t r : new_rows) {
             if (fi >= free_slots.size()) {
                 break; // cap exhausted this fire (cap=64 > max span width, should not happen)
             }
+            const uint32_t rank_i = (uint32_t) fi;
             const size_t si = free_slots[fi++];
             const double pos = (double) st0.ret_pos[r];
+            // Rebase contiguously by ascending row rank (NEVER by out-of-order slot id `si`!)
+            // so adjacent tokens within a retrieved span keep exact +1 relative RoPE distance.
             const bool need_rebase = use_rebase && (window_lo > (double) unfold_sink_guard() + (double) FOLD_UNFOLD_CAP) && (pos < window_lo - (double) FOLD_UNFOLD_CAP);
             const double eff_pos = need_rebase
-                    ? llama_fold_rebase_pos(pos, window_lo, unfold_sink_guard(), (uint32_t) si, FOLD_UNFOLD_CAP)
+                    ? llama_fold_rebase_pos(pos, window_lo, unfold_sink_guard(), rank_i, total_new)
                     : pos;
             const bool is_rebased = need_rebase && std::abs(eff_pos - pos) > 0.25;
             const uint32_t cell = fold_exact_window + FOLD_BINS_MAX + (uint32_t) si;
@@ -2064,7 +2068,8 @@ llama_kv_cache_fold::unfold_hit llama_kv_cache_fold::unfold_index_top1(
         }
         idx.ir_radar.score_query(
                 q_ptr, n_head, d, excl_pos, excl_radius,
-                hit.score, hit.row, hit.pos, hit.mean, hit.sd, hit.second, hit.n_rows);
+                hit.score, hit.row, hit.pos, hit.mean, hit.sd, hit.second, hit.n_rows,
+                &st, unfold_sink_guard());
         return hit;
     }
     auto is_excluded = [&](float p) {
